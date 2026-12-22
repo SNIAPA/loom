@@ -165,7 +165,11 @@ impl Session {
         let jj = Jj::root(path)?;
         let path = jj.0.clone();
         if !path.join(META).is_file() {
-            return Err(Error::new("OUT_OF_SCOPE", "Not a taskws workspace"));
+            return Err(Error::new(
+                "OUT_OF_SCOPE",
+                "Not a taskws workspace; run inside one or pass -C PATH",
+            )
+            .recovery("cd <workspace> or pass -C <workspace> to taskws"));
         }
         let lock = Lock::take(&path, op, wait)?;
         let meta: Meta = decode(&fs::read_to_string(path.join(META))?)?;
@@ -403,4 +407,112 @@ impl Session {
             .map_err(|err| Error::new("IO_FAILURE", err.to_string()).unknown())?;
         Ok(json!({"closed": true, "path": self.path, "state": state}))
     }
+}
+
+fn source_repo(path: &Path) -> Result<PathBuf> {
+    let root = Jj::root(path)?;
+    if root.0.join(META).is_file() {
+        let meta: Meta = decode(&fs::read_to_string(root.0.join(META))?)?;
+        return Ok(meta.repo);
+    }
+    Ok(root.0)
+}
+
+fn task_workspaces(repo: &Path) -> Result<Vec<(PathBuf, Meta)>> {
+    let parent = repo
+        .parent()
+        .ok_or_else(|| Error::new("IO_FAILURE", "Repository has no parent directory"))?;
+    let mut found = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let path = entry?.path();
+        if path == repo || !path.join(META).is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(path.join(META)) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<Meta>(&raw) else {
+            continue;
+        };
+        if meta.repo == repo {
+            found.push((path, meta));
+        }
+    }
+    found.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    Ok(found)
+}
+
+fn probe_lock(path: &Path) -> Result<Value> {
+    match Lock::take(path, "task_probe", Duration::ZERO) {
+        Ok(_lock) => Ok(Value::Null),
+        Err(err) if err.code == "LOCKED" => Ok(err.details["holder"].clone()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn list_tasks(path: &Path) -> Result<Value> {
+    let repo = source_repo(path)?;
+    let mut rows = Vec::new();
+    for (ws, meta) in task_workspaces(&repo)? {
+        let holder = probe_lock(&ws)?;
+        let jj = Jj(ws.clone());
+        let head = jj.one("@").ok();
+        rows.push(json!({
+            "name": meta.name,
+            "path": ws,
+            "task": head.as_ref().map(|r| r.description.clone()),
+            "empty": head.as_ref().map(|r| r.empty),
+            "locked": holder,
+        }));
+    }
+    Ok(json!({"repo": repo, "workspaces": rows}))
+}
+
+pub fn gc_tasks(path: &Path) -> Result<Value> {
+    let repo = source_repo(path)?;
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    for (ws, meta) in task_workspaces(&repo)? {
+        let lock = match Lock::take(&ws, "task_gc", Duration::ZERO) {
+            Ok(lock) => lock,
+            Err(err) if err.code == "LOCKED" => {
+                kept.push(json!({"name": meta.name, "path": ws, "reason": "locked", "holder": err.details["holder"].clone()}));
+                continue;
+            }
+            Err(err) => {
+                kept.push(json!({"name": meta.name, "path": ws, "reason": err.message}));
+                continue;
+            }
+        };
+        let jj = Jj(ws.clone());
+        let empty = jj
+            .snapshot()
+            .and_then(|_| jj.one("@"))
+            .is_ok_and(|rev| rev.empty);
+        if !empty {
+            kept.push(json!({"name": meta.name, "path": ws, "reason": "unlanded work"}));
+            drop(lock);
+            continue;
+        }
+        let outcome = Jj(repo.clone())
+            .run([
+                "--ignore-working-copy",
+                "workspace",
+                "forget",
+                "--",
+                &meta.name,
+            ])
+            .and_then(|_| fs::remove_dir_all(&ws).map_err(Into::into));
+        match outcome {
+            Ok(()) => {
+                drop(lock);
+                removed.push(json!({"name": meta.name, "path": ws}));
+            }
+            Err(err) => {
+                drop(lock);
+                kept.push(json!({"name": meta.name, "path": ws, "reason": err.message}));
+            }
+        }
+    }
+    Ok(json!({"repo": repo, "removed": removed, "kept": kept}))
 }

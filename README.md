@@ -1,7 +1,7 @@
 # taskws
 
 `taskws` creates a sibling jj workspace for each task. The CLI and the MCP
-stdio server expose the same 18 operations and JSON results. Requires Linux,
+stdio server expose the same 20 operations and JSON results. Requires Linux,
 Rust 1.89 or newer, and a recent `jj` with `jj util snapshot` (tested on 0.47.1).
 The source repo must have an unambiguous local `main` bookmark.
 
@@ -17,15 +17,19 @@ cd "$workspace"
 ```
 
 Run `taskws --help` for all commands. Exit codes are 0 for success, 1 for a
-runtime error, and 2 for invalid usage. CLI JSON goes to stdout. `--wait SECS`
-waits up to the given duration for a busy task lock; the default is no wait.
+runtime error, and 2 for invalid usage. CLI JSON goes to stdout. `-C PATH` (or
+`--workspace PATH`) runs any command against the task workspace at PATH instead
+of the process working directory. `task open` includes `enter`, the `cd` line
+for the new workspace. `write PATH` and `edit PATH` read content or hunk JSON
+from stdin when the argument is omitted. Usage errors carry the command syntax
+in `recovery`. `--wait SECS` waits up to the given duration for a busy task lock; the default is no wait.
 The lock coordinates `taskws` clients, not direct filesystem or jj commands.
 Do not modify a workspace concurrently outside the tool.
 
 ## Editing and history
 
 `read PATH [--offset N] [--limit N]` returns one-based line numbers, line
-anchors, and a whole-file hash. To replace or delete an existing file, pass
+anchors, and a whole-file hash; without `--limit` it returns up to 2000 lines. To replace or delete an existing file, pass
 its hash as `--expected-hash`. `write` without a hash is create-only.
 
 `edit PATH HUNKS` takes a JSON array. In each hunk, `line` is the first line to
@@ -51,7 +55,12 @@ conflicts, the error includes `applied: true`, the checkpoint, and the
 conflicted paths per revision. If a file was written but its snapshot failed,
 `applied` is `"unknown"`; run `task status` before further mutations.
 `task close` refuses unlanded changes unless `--discard` is explicit. There
-is no landing operation.
+is no landing operation. `task list --repo PATH` lists the task workspaces of
+the source repository with their task text, emptiness and lock holder.
+`task gc --repo PATH` forgets and deletes task workspaces that are unlocked
+and have an empty change; workspace with work or a held lock are reported in
+`kept` and left alone. Both commands also accept a workspace path and resolve
+its source repository.
 
 ## MCP
 

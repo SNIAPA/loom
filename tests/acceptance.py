@@ -99,7 +99,7 @@ def mcp_test(repo):
     assert [r["id"] for r in replies] == list(range(1, 8))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == "task_open task_status task_close read edit write remove list grep log diff new describe squash split rebase abandon restore".split()
+    assert names == "task_open task_status task_close task_list task_gc read edit write remove list grep log diff new describe squash split rebase abandon restore".split()
     assert replies[2]["result"]["structuredContent"]["code"] == "OUT_OF_SCOPE"
     assert replies[4]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
     assert replies[5]["result"]["structuredContent"]["lines"][0]["text"] == "via MCP"

@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
-use crate::session::Session;
+use crate::session::{self, Session};
 use crate::{files, history};
 
 #[derive(Clone, Copy)]
@@ -97,8 +97,13 @@ const fn flag(name: &'static str, kind: Kind, required: bool) -> Argument {
 
 pub struct Context {
     pub repo: PathBuf,
+    pub dir: PathBuf,
     pub wait: Duration,
     pub session: Option<Session>,
+}
+
+pub fn needs_session(name: &str) -> bool {
+    !matches!(name, "task_open" | "task_list" | "task_gc")
 }
 
 pub struct Op {
@@ -238,7 +243,7 @@ impl Op {
 
     pub fn invoke(&self, ctx: &mut Context, args: &Value) -> Result {
         self.validate(args)?;
-        if self.name != "task_open" {
+        if needs_session(self.name) {
             ctx.session
                 .as_mut()
                 .ok_or_else(|| {
@@ -262,7 +267,7 @@ pub static OPS: &[Op] = &[
     op!(
         "task_open",
         "task open",
-        "Create and open a task workspace from main",
+        "Create and open a task workspace from main; enter is the cd command for it",
         [pos("text", Text, true), flag("repo", Text, false)],
         |c, a| {
             if c.session.is_some() {
@@ -270,12 +275,13 @@ pub static OPS: &[Op] = &[
                     Error::new("OUT_OF_SCOPE", "A task is already bound").recovery("task_close")
                 );
             }
-            let repo = a["repo"].as_str().map_or(c.repo.as_path(), Path::new);
+            let repo = a["repo"].as_str().map_or(c.dir.as_path(), Path::new);
             let session = Session::open(repo, s(a, "text", ""), c.wait)?;
             let state = session.mutation_state();
             let path = session.path.clone();
             c.session = Some(session);
             let mut state = state?;
+            state["enter"] = json!(format!("cd {}", path.display()));
             state["path"] = json!(path);
             Ok(state)
         }
@@ -299,9 +305,23 @@ pub static OPS: &[Op] = &[
         }
     ),
     op!(
+        "task_list",
+        "task list",
+        "List task workspaces of the source repository with lock holder and emptiness",
+        [flag("repo", Text, false)],
+        |c, a| session::list_tasks(a["repo"].as_str().map_or(c.dir.as_path(), Path::new))
+    ),
+    op!(
+        "task_gc",
+        "task gc",
+        "Remove unlocked empty task workspaces of the source repository",
+        [flag("repo", Text, false)],
+        |c, a| session::gc_tasks(a["repo"].as_str().map_or(c.dir.as_path(), Path::new))
+    ),
+    op!(
         "read",
         "read",
-        "Read numbered UTF-8 lines and version-bound anchors",
+        "Read numbered UTF-8 lines and version-bound anchors, up to 2000 lines by default",
         [
             pos("path", Text, true),
             flag("offset", Positive, false),
@@ -311,13 +331,13 @@ pub static OPS: &[Op] = &[
             c.session.as_ref().unwrap(),
             s(a, "path", ""),
             n(a, "offset", 1),
-            n(a, "limit", 200)
+            n(a, "limit", 2000)
         )
     ),
     op!(
         "edit",
         "edit",
-        "Atomically replace lines using hashes from read",
+        "Atomically replace lines using hashes from read; CLI reads hunks JSON from stdin when omitted",
         [pos("path", Text, true), pos("hunks", Hunks, true)],
         |c, a| files::edit(
             c.session.as_ref().unwrap(),
@@ -328,7 +348,7 @@ pub static OPS: &[Op] = &[
     op!(
         "write",
         "write",
-        "Create a file, or replace it with its expected hash",
+        "Create a file, or replace it with its expected hash; CLI reads content from stdin when omitted",
         [
             pos("path", Text, true),
             pos("content", Text, true),

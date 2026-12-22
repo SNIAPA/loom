@@ -7,25 +7,42 @@ mod mcp;
 mod ops;
 mod session;
 
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use error::Result;
-use ops::{Context, OPS, usage};
+use error::{Error, Result};
+use ops::{Context, OPS, needs_session, usage};
 use session::Session;
 
-fn global_options(args: Vec<String>) -> Result<(Vec<String>, Duration)> {
+fn global_options(args: Vec<String>) -> Result<(Vec<String>, Duration, Option<PathBuf>)> {
     let mut args = args.into_iter();
     let mut rest = Vec::new();
     let mut wait = None;
+    let mut dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if arg == "--" {
             rest.push(arg);
             rest.extend(args);
             break;
+        }
+        if arg == "-C" || arg == "--workspace" {
+            let value = args
+                .next()
+                .ok_or_else(|| usage("-C needs a workspace path"))?;
+            if dir.replace(PathBuf::from(value)).is_some() {
+                return Err(usage("Duplicate -C"));
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--workspace=") {
+            if dir.replace(PathBuf::from(value)).is_some() {
+                return Err(usage("Duplicate -C"));
+            }
+            continue;
         }
         let value = if arg == "--wait" {
             Some(args.next().ok_or_else(|| usage("--wait needs seconds"))?)
@@ -46,7 +63,14 @@ fn global_options(args: Vec<String>) -> Result<(Vec<String>, Duration)> {
             rest.push(arg);
         }
     }
-    Ok((rest, wait.unwrap_or_default()))
+    Ok((rest, wait.unwrap_or_default(), dir))
+}
+
+fn annotated(mut err: Box<Error>, op: &ops::Op) -> Box<Error> {
+    if err.code == "USAGE" && err.recovery.is_null() {
+        err.recovery = json!(format!("Usage: taskws {}", op.help()));
+    }
+    err
 }
 
 fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
@@ -57,10 +81,16 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
                 .map_err(|_| usage("Arguments must be UTF-8"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let (args, wait) = global_options(args)?;
+    let (args, wait, dir) = global_options(args)?;
     let cwd = std::env::current_dir()?;
+    let dir = match dir {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => cwd.join(path),
+        None => cwd.clone(),
+    };
     let mut ctx = Context {
         repo: cwd.clone(),
+        dir: dir.clone(),
         wait,
         session: None,
     };
@@ -68,7 +98,7 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
         return Err(usage("Missing command; see taskws --help"));
     };
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("Usage: taskws [--wait SECS] COMMAND\n       taskws mcp --repo PATH\n");
+        println!("Usage: taskws [--wait SECS] [-C PATH] COMMAND\n       taskws mcp --repo PATH\n");
         for op in OPS {
             println!("  {:<53} {}", op.help(), op.description);
         }
@@ -81,13 +111,14 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
             [_, arg] if arg.starts_with("--repo=") => ctx.repo = PathBuf::from(&arg[7..]),
             _ => return Err(usage("Usage: taskws mcp --repo PATH")),
         }
+        ctx.dir = ctx.repo.clone();
         mcp::serve(ctx)?;
         return Ok(None);
     }
     let (name, skip) = if cmd == "task" {
         let sub = args
             .get(1)
-            .ok_or_else(|| usage("Expected task open, status, or close"))?;
+            .ok_or_else(|| usage("Expected task open, status, close, list, or gc"))?;
         (format!("task {sub}"), 2)
     } else {
         (cmd.to_owned(), 1)
@@ -107,10 +138,28 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
         );
         return Ok(None);
     }
-    let params = op.parse(&args[skip..])?;
-    op.validate(&params)?;
-    if op.name != "task_open" {
-        ctx.session = Some(Session::attach(Path::new(&cwd), op.name, wait)?);
+    let mut params = op.parse(&args[skip..]).map_err(|err| annotated(err, op))?;
+    if let Err(err) = op.validate(&params) {
+        let from_stdin = matches!(
+            (op.name, err.message.as_str()),
+            ("write", "Missing argument content") | ("edit", "Missing argument hunks")
+        );
+        if err.code != "USAGE" || !from_stdin || std::io::stdin().is_terminal() {
+            return Err(annotated(err, op));
+        }
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        if op.name == "write" {
+            params["content"] = json!(input);
+        } else {
+            params["hunks"] = serde_json::from_str(&input).map_err(|e| {
+                annotated(usage(format!("Expected a JSON array on stdin: {e}")), op)
+            })?;
+        }
+        op.validate(&params).map_err(|err| annotated(err, op))?;
+    }
+    if needs_session(op.name) {
+        ctx.session = Some(Session::attach(Path::new(&dir), op.name, wait)?);
     }
     op.invoke(&mut ctx, &params).map(Some)
 }
