@@ -504,9 +504,20 @@ pub fn untracked(session: &Session, commit: &str) -> Result<Vec<String>> {
     Ok(untracked)
 }
 
-pub fn grep(session: &Session, pattern: &str, path: &str, limit: usize) -> Result {
+pub fn grep(
+    session: &Session,
+    pattern: &str,
+    path: &str,
+    limit: usize,
+    ignore_case: bool,
+) -> Result {
+    let regex = regex::RegexBuilder::new(pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .map_err(|err| crate::ops::usage(err.to_string()))?;
     let file = resolve(&session.path, path)?;
-    let mut matches = Vec::new();
+    let mut out = String::new();
+    let mut count = 0;
     walk(&file.disk, usize::MAX, &mut |path, kind| {
         if kind == "file" {
             let bytes = fs::read(path)?;
@@ -514,10 +525,11 @@ pub fn grep(session: &Session, pattern: &str, path: &str, limit: usize) -> Resul
                 && let Ok(content) = std::str::from_utf8(&bytes)
             {
                 for (i, line) in content.lines().enumerate() {
-                    if line.contains(pattern) {
+                    if regex.is_match(line) {
                         let path = path.strip_prefix(&session.path).unwrap().to_string_lossy();
-                        matches.push(json!({"path": path, "number": i + 1, "text": line}));
-                        if matches.len() >= limit {
+                        out.push_str(&format!("{}:{}|{}\n", path, i + 1, line));
+                        count += 1;
+                        if count >= limit {
                             return Ok(false);
                         }
                     }
@@ -526,5 +538,5 @@ pub fn grep(session: &Session, pattern: &str, path: &str, limit: usize) -> Resul
         }
         Ok(true)
     })?;
-    Ok(json!({"matches": matches}))
+    Ok(json!(out))
 }

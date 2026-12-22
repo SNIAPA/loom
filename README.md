@@ -46,7 +46,12 @@ is separated from surrounding lines by newlines as needed; at EOF `new` is
 written verbatim. Hunks apply in order to the evolving text, and any failure
 leaves the file untouched. Malformed hunks fail with `USAGE`.
 Paths are workspace-relative; listing and searching do not follow child
-symlinks. `grep` matches literal text in UTF-8 files.
+symlinks. `grep PATTERN [PATH] [--ignore-case] [--limit N]` prints plain text,
+one `PATH:NUMBER|TEXT` line per match in UTF-8 files (relative path, one-based
+line number, trailing newline stripped), with no JSON wrapper or header.
+PATTERN is a Rust regex (no lookaround or backreferences), limited to 100
+matches by default; `--ignore-case` enables case-insensitive matching, and an
+invalid regex fails with `USAGE`. No matches produce empty output.
 
 File mutations snapshot into the current jj change. Use `new` to start a new
 change. The returned `checkpoint` is the working-copy commit ID, not a

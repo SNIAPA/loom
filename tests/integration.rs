@@ -479,3 +479,59 @@ fn gc_removes_only_empty_unlocked_workspaces() {
     assert!(list.contains("Has work"), "{list}");
     assert!(!list.contains("Left empty"), "{list}");
 }
+
+#[test]
+fn grep_supports_regex_flags_limit_and_errors() {
+    let f = Fixture::new();
+    let (_ws, path) = open(&f, "Grep task");
+    ok(run(
+        BIN,
+        &f.dir,
+        &["-C", &path, "write", "g.txt", "alpha\nbeta\ngamma\ndelta\n"],
+    ));
+    let out = ok(run(
+        BIN,
+        &f.dir,
+        &["-C", &path, "grep", "alpha|gamma"],
+    ));
+    assert_eq!(out, "g.txt:1|alpha\ng.txt:3|gamma\n");
+    assert!(serde_json::from_str::<serde_json::Value>(&out).is_err());
+
+    let out = ok(run(BIN, &f.dir, &["-C", &path, "grep", "^[bd]"]));
+    assert_eq!(out, "g.txt:2|beta\ng.txt:4|delta\n");
+
+    assert_eq!(
+        ok(run(BIN, &f.dir, &["-C", &path, "grep", "BETA"])),
+        ""
+    );
+    let out = ok(run(
+        BIN,
+        &f.dir,
+        &["-C", &path, "grep", "BETA", "--ignore-case"],
+    ));
+    assert_eq!(out, "g.txt:2|beta\n");
+
+    let out = ok(run(BIN, &f.dir, &["-C", &path, "grep", "beta"]));
+    assert_eq!(out, "g.txt:2|beta\n");
+
+    let out = run(BIN, &f.dir, &["-C", &path, "grep", "("]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = parsed(out);
+    assert_eq!(err["code"], "USAGE");
+    assert!(
+        err["message"].as_str().unwrap().contains("regex"),
+        "{err}"
+    );
+
+    ok(run(
+        BIN,
+        &f.dir,
+        &["-C", &path, "write", "many.txt", "hit\nhit\nhit\nhit\n"],
+    ));
+    let out = ok(run(
+        BIN,
+        &f.dir,
+        &["-C", &path, "grep", "hit", "many.txt", "--limit", "2"],
+    ));
+    assert_eq!(out, "many.txt:1|hit\nmany.txt:2|hit\n");
+}

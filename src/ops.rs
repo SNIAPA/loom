@@ -389,17 +389,19 @@ pub static OPS: &[Op] = &[
     op!(
         "grep",
         "grep",
-        "Find literal text in workspace UTF-8 files",
+        "Find lines matching a regex in workspace UTF-8 files as PATH:NUMBER|TEXT lines",
         [
             pos("pattern", Text, true),
             pos("path", Text, false),
+            flag("ignore_case", Bool, false),
             flag("limit", Positive, false)
         ],
         |c, a| files::grep(
             c.session.as_ref().unwrap(),
             s(a, "pattern", ""),
             s(a, "path", "."),
-            n(a, "limit", 100)
+            n(a, "limit", 100),
+            a["ignore_case"] == true
         )
     ),
     op!(

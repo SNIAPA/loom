@@ -109,7 +109,8 @@ def mcp_test(repo):
         request(6, "tools/call", name="read", arguments={"path": "mcp.txt"}),
         request(7, "tools/call", name="edit", arguments={"path": "mcp.txt", "hunks": [{"old": "via MCP", "new": "via MCP edited"}]}),
         request(8, "tools/call", name="read", arguments={"path": "mcp.txt"}),
-        request(9, "tools/call", name="ws_close", arguments={"discard": True}),
+        request(9, "tools/call", name="grep", arguments={"pattern": "via MCP", "path": "mcp.txt"}),
+        request(10, "tools/call", name="ws_close", arguments={"discard": True}),
     ]
     wire = "".join(json.dumps(r) + "\n" for r in requests)
     cmd = [BIN, "mcp", "--repo", str(repo)]
@@ -118,7 +119,7 @@ def mcp_test(repo):
     print(p.stdout, end="")
     assert p.returncode == 0 and not p.stderr, p
     replies = [json.loads(line) for line in p.stdout.splitlines()]
-    assert [r["id"] for r in replies] == list(range(1, 10))
+    assert [r["id"] for r in replies] == list(range(1, 11))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
     assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep log diff new describe squash split rebase abandon restore tamper".split()
@@ -128,7 +129,10 @@ def mcp_test(repo):
     assert replies[5]["result"]["content"][0]["text"] == "1|via MCP\n"
     assert replies[6]["result"]["isError"] is False
     assert replies[7]["result"]["content"][0]["text"] == "1|via MCP edited\n"
-    assert replies[8]["result"]["structuredContent"]["closed"]
+    assert replies[8]["result"]["isError"] is False
+    assert replies[8]["result"]["content"][0]["text"] == "mcp.txt:1|via MCP edited\n"
+    assert replies[8]["result"]["structuredContent"] == "mcp.txt:1|via MCP edited\n"
+    assert replies[9]["result"]["structuredContent"]["closed"]
     assert not Path(replies[3]["result"]["structuredContent"]["path"]).exists()
     print(f"$ {shlex.join(cmd)} # interactive MCP lock check", flush=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
@@ -416,7 +420,16 @@ def acceptance(root):
     assert (ws / "a.txt").read_text() == "first\nupdated\n"
     assert task(ws, "read", "../repo/a.txt", code=1)["code"] == "ESCAPE"
     assert task(ws, "write", "escape/fail", "x", code=1)["code"] == "ESCAPE"
-    assert task(ws, "grep", "updated")["matches"][0]["number"] == 2
+    assert run(ws, BIN, "grep", "updated") == "a.txt:2|updated\n"
+    assert run(ws, BIN, "grep", "first|updated", "a.txt") == "a.txt:1|first\na.txt:2|updated\n"
+    assert run(ws, BIN, "grep", "^f", "a.txt") == "a.txt:1|first\n"
+    assert run(ws, BIN, "grep", "FIRST", "a.txt") == ""
+    assert run(ws, BIN, "grep", "FIRST", "a.txt", "--ignore-case") == "a.txt:1|first\n"
+    err = task(ws, "grep", "(", "a.txt", code=2)
+    assert err["code"] == "USAGE" and "regex" in err["message"].lower()
+    task(ws, "write", "many.txt", "hit\n" * 5)
+    assert run(ws, BIN, "grep", "hit", "many.txt", "--limit", "2") == "many.txt:1|hit\nmany.txt:2|hit\n"
+    task(ws, "remove", "many.txt")
     assert task(ws, "list", ".", "--depth", "1")["entries"][0]["path"] == "a.txt"
     task(ws, "write", "a.txt", "first\nupdated\n")
     task(ws, "write", "delete.txt", "remove me")
