@@ -68,7 +68,7 @@ fn global_options(args: Vec<String>) -> Result<(Vec<String>, Duration, Option<Pa
 
 fn annotated(mut err: Box<Error>, op: &ops::Op) -> Box<Error> {
     if err.code == "USAGE" && err.recovery.is_null() {
-        err.recovery = json!(format!("Usage: taskws {}", op.help()));
+        err.recovery = json!(format!("Usage: loom {}", op.help()));
     }
     err
 }
@@ -95,10 +95,10 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
         session: None,
     };
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Err(usage("Missing command; see taskws --help"));
+        return Err(usage("Missing command; see loom --help"));
     };
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("Usage: taskws [--wait SECS] [-C PATH] COMMAND\n       taskws mcp --repo PATH\n");
+        println!("Usage: loom [--wait SECS] [-C PATH] COMMAND\n       loom mcp --repo PATH\n");
         for op in OPS {
             println!("  {:<53} {}", op.help(), op.description);
         }
@@ -109,17 +109,17 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
         match args.as_slice() {
             [_, flag, repo] if flag == "--repo" => ctx.repo = PathBuf::from(repo),
             [_, arg] if arg.starts_with("--repo=") => ctx.repo = PathBuf::from(&arg[7..]),
-            _ => return Err(usage("Usage: taskws mcp --repo PATH")),
+            _ => return Err(usage("Usage: loom mcp --repo PATH")),
         }
         ctx.dir = ctx.repo.clone();
         mcp::serve(ctx)?;
         return Ok(None);
     }
-    let (name, skip) = if cmd == "task" {
+    let (name, skip) = if cmd == "ws" {
         let sub = args
             .get(1)
-            .ok_or_else(|| usage("Expected task open, status, close, list, or gc"))?;
-        (format!("task {sub}"), 2)
+            .ok_or_else(|| usage("Expected ws open, status, close, list, or gc"))?;
+        (format!("ws {sub}"), 2)
     } else {
         (cmd.to_owned(), 1)
     };
@@ -132,7 +132,7 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
         .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
     {
         println!(
-            "Usage: taskws [--wait SECS] {}\n{}",
+            "Usage: loom [--wait SECS] {}\n{}",
             op.help(),
             op.description
         );

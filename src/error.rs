@@ -47,7 +47,7 @@ impl Error {
 
     pub fn unknown(mut self: Box<Self>) -> Box<Self> {
         self.applied = json!("unknown");
-        self.recovery("task status")
+        self.recovery("ws status")
     }
 }
 

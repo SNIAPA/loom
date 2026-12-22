@@ -118,7 +118,7 @@ pub fn rebase(session: &mut Session) -> Result {
     let Some(root) = view.stack.last() else {
         return Err(Error::new(
             "OUT_OF_SCOPE",
-            "There is no task stack to rebase",
+            "There is no workspace stack to rebase",
         ));
     };
     session.guard_rewrite(&view, &root.commit_id)?;

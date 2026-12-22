@@ -31,7 +31,7 @@ fn response(ctx: &mut Context, line: &str) -> Option<Value> {
                 .as_str()
                 .filter(|p| PROTOCOLS.contains(p))
                 .unwrap_or(PROTOCOLS[0]);
-            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"taskws","version":env!("CARGO_PKG_VERSION")}})
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"loom","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
         "tools/list" => {

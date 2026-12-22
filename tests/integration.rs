@@ -15,7 +15,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "taskws-test-{}-{}",
+            "loom-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -52,12 +52,12 @@ fn ok(out: Output) -> String {
 fn jj(dir: &Path, args: &[&str]) -> String {
     ok(run("jj", dir, args))
 }
-const BIN: &str = env!("CARGO_BIN_EXE_taskws");
+const BIN: &str = env!("CARGO_BIN_EXE_loom");
 
 #[test]
 fn open_uses_main_and_sets_description() {
     let f = Fixture::new();
-    let out = ok(run(BIN, &f.repo, &["task", "open", "Write the first task"]));
+    let out = ok(run(BIN, &f.repo, &["ws", "open", "Write the first task"]));
     assert!(out.contains("\"path\":"), "no workspace path in {out}");
     let ws = fs::read_dir(&f.dir)
         .unwrap()
@@ -101,7 +101,7 @@ fn field(out: &str, name: &str) -> String {
         .to_owned()
 }
 fn open(f: &Fixture, text: &str) -> (PathBuf, String) {
-    let out = ok(run(BIN, &f.repo, &["task", "open", text]));
+    let out = ok(run(BIN, &f.repo, &["ws", "open", text]));
     let path = field(&out, "path");
     (PathBuf::from(&path), path)
 }
@@ -130,7 +130,7 @@ fn workspace_flag_and_stdin_edits() {
     ));
     let read = ok(run(BIN, &f.dir, &["-C", &path, "read", "notes.txt"]));
     assert!(read.contains("\"text\":\"TWO\""), "{read}");
-    let out = ok(run(BIN, &f.dir, &["-C", &path, "task", "status"]));
+    let out = ok(run(BIN, &f.dir, &["-C", &path, "ws", "status"]));
     assert!(ws.join("notes.txt").is_file());
     assert!(out.contains("\"stale_main\":false"), "{out}");
 }
@@ -144,7 +144,7 @@ fn usage_errors_carry_syntax() {
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         value["recovery"],
-        "Usage: taskws remove PATH --expected-hash EXPECTED-HASH"
+        "Usage: loom remove PATH --expected-hash EXPECTED-HASH"
     );
 }
 
@@ -158,14 +158,14 @@ fn gc_removes_only_empty_unlocked_workspaces() {
         &["-C", &kept_path, "write", "work.txt", "x"],
     ));
     let (orphan, orphan_path) = open(&f, "Left empty");
-    let out = ok(run(BIN, &f.repo, &["task", "gc"]));
+    let out = ok(run(BIN, &f.repo, &["ws", "gc"]));
     let value: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(value["removed"].as_array().unwrap().len(), 1);
     assert_eq!(value["removed"][0]["path"], orphan_path.as_str());
     assert_eq!(value["kept"][0]["path"], kept_path.as_str());
     assert_eq!(value["kept"][0]["reason"], "unlanded work");
     assert!(!orphan.exists());
-    let list = ok(run(BIN, &f.repo, &["task", "list"]));
+    let list = ok(run(BIN, &f.repo, &["ws", "list"]));
     assert!(list.contains("Has work"), "{list}");
     assert!(!list.contains("Left empty"), "{list}");
 }

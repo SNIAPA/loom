@@ -136,7 +136,7 @@ fn replace(file: &Path, bytes: &[u8], create: bool) -> Result<()> {
     };
     let (mut temp, stage) = loop {
         let stage = parent.join(format!(
-            ".taskws-{}-{}.tmp",
+            ".loom-{}-{}.tmp",
             std::process::id(),
             TEMP.fetch_add(1, Ordering::Relaxed)
         ));

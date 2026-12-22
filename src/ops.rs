@@ -103,7 +103,7 @@ pub struct Context {
 }
 
 pub fn needs_session(name: &str) -> bool {
-    !matches!(name, "task_open" | "task_list" | "task_gc")
+    !matches!(name, "ws_open" | "ws_list" | "ws_gc")
 }
 
 pub struct Op {
@@ -247,7 +247,7 @@ impl Op {
             ctx.session
                 .as_mut()
                 .ok_or_else(|| {
-                    Error::new("OUT_OF_SCOPE", "No task is bound").recovery("task_open")
+                    Error::new("OUT_OF_SCOPE", "No workspace is bound").recovery("ws_open")
                 })?
                 .mark(self.name)?;
         }
@@ -265,14 +265,14 @@ macro_rules! op {
 
 pub static OPS: &[Op] = &[
     op!(
-        "task_open",
-        "task open",
-        "Create and open a task workspace from main; enter is the cd command for it",
+        "ws_open",
+        "ws open",
+        "Create and open a workspace from main; enter is the cd command for it",
         [pos("text", Text, true), flag("repo", Text, false)],
         |c, a| {
             if c.session.is_some() {
                 return Err(
-                    Error::new("OUT_OF_SCOPE", "A task is already bound").recovery("task_close")
+                    Error::new("OUT_OF_SCOPE", "A workspace is already bound").recovery("ws_close")
                 );
             }
             let repo = a["repo"].as_str().map_or(c.dir.as_path(), Path::new);
@@ -287,16 +287,16 @@ pub static OPS: &[Op] = &[
         }
     ),
     op!(
-        "task_status",
-        "task status",
-        "Snapshot and reconcile the bound task",
+        "ws_status",
+        "ws status",
+        "Snapshot and reconcile the bound workspace",
         [],
         |c, _| Ok(json!(c.session.as_ref().unwrap().reconcile()?))
     ),
     op!(
-        "task_close",
-        "task close",
-        "Forget and remove the task workspace",
+        "ws_close",
+        "ws close",
+        "Forget and remove the workspace",
         [flag("discard", Bool, false)],
         |c, a| {
             let result = c.session.as_ref().unwrap().close(a["discard"] == true)?;
@@ -305,18 +305,18 @@ pub static OPS: &[Op] = &[
         }
     ),
     op!(
-        "task_list",
-        "task list",
-        "List task workspaces of the source repository with lock holder and emptiness",
+        "ws_list",
+        "ws list",
+        "List workspaces of the source repository with lock holder and emptiness",
         [flag("repo", Text, false)],
-        |c, a| session::list_tasks(a["repo"].as_str().map_or(c.dir.as_path(), Path::new))
+        |c, a| session::list_workspaces(a["repo"].as_str().map_or(c.dir.as_path(), Path::new))
     ),
     op!(
-        "task_gc",
-        "task gc",
-        "Remove unlocked empty task workspaces of the source repository",
+        "ws_gc",
+        "ws gc",
+        "Remove unlocked empty workspaces of the source repository",
         [flag("repo", Text, false)],
-        |c, a| session::gc_tasks(a["repo"].as_str().map_or(c.dir.as_path(), Path::new))
+        |c, a| session::gc_workspaces(a["repo"].as_str().map_or(c.dir.as_path(), Path::new))
     ),
     op!(
         "read",
@@ -402,7 +402,7 @@ pub static OPS: &[Op] = &[
     op!(
         "log",
         "log",
-        "List task revisions, or show one permitted revision",
+        "List workspace revisions, or show one permitted revision",
         [pos("revision", Text, false)],
         |c, a| history::log(c.session.as_ref().unwrap(), a["revision"].as_str())
     ),
@@ -425,14 +425,14 @@ pub static OPS: &[Op] = &[
     op!(
         "new",
         "new",
-        "Start a new change on the task stack",
+        "Start a new change on the workspace stack",
         [pos("text", Text, false)],
         |c, a| history::new(c.session.as_mut().unwrap(), s(a, "text", ""))
     ),
     op!(
         "describe",
         "describe",
-        "Set the description of a task change",
+        "Set the description of a change",
         [pos("text", Text, true), flag("revision", Text, false)],
         |c, a| history::describe(
             c.session.as_mut().unwrap(),
@@ -443,7 +443,7 @@ pub static OPS: &[Op] = &[
     op!(
         "squash",
         "squash",
-        "Squash a task change into its task-owned parent",
+        "Squash a change into its workspace-owned parent",
         [pos("revision", Text, false), flag("text", Text, false)],
         |c, a| history::squash(
             c.session.as_mut().unwrap(),
@@ -454,7 +454,7 @@ pub static OPS: &[Op] = &[
     op!(
         "split",
         "split",
-        "Split selected paths into a distinct task change",
+        "Split selected paths into a distinct change",
         [
             pos("paths", Paths, true),
             flag("text", Text, false),
@@ -470,14 +470,14 @@ pub static OPS: &[Op] = &[
     op!(
         "rebase",
         "rebase",
-        "Rebase the whole task stack onto current main",
+        "Rebase the whole workspace stack onto current main",
         [],
         |c, _| history::rebase(c.session.as_mut().unwrap())
     ),
     op!(
         "abandon",
         "abandon",
-        "Abandon a task change",
+        "Abandon a change",
         [pos("revision", Text, false)],
         |c, a| history::abandon(c.session.as_mut().unwrap(), s(a, "revision", "@"))
     ),

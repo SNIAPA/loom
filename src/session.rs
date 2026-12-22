@@ -10,8 +10,8 @@ use crate::jj::{Jj, Revision, decode, fileset};
 use crate::lock::Lock;
 
 const MAIN: &str = "bookmarks(exact:\"main\")";
-const META: &str = ".jj/taskws.json";
-const PENDING: &str = ".jj/taskws-pending.json";
+const META: &str = ".jj/loom.json";
+const PENDING: &str = ".jj/loom-pending.json";
 
 #[derive(Serialize, Deserialize)]
 struct Meta {
@@ -76,7 +76,7 @@ impl View {
         }
         Err(Error::new(
             "OUT_OF_SCOPE",
-            "Revision is not an unambiguous task revision or permitted alias",
+            "Revision is not an unambiguous workspace revision or permitted alias",
         )
         .details(json!({"revision": input})))
     }
@@ -97,7 +97,7 @@ impl Session {
         if repo.0.join(META).is_file() {
             return Err(Error::new(
                 "OUT_OF_SCOPE",
-                "Open new tasks from the source repository, not a task workspace",
+                "Open new workspaces from the source repository, not a workspace",
             ));
         }
         repo.snapshot()?;
@@ -135,7 +135,7 @@ impl Session {
             return Err(err);
         }
         let setup = (|| {
-            let lock = Lock::take(&path, "task_open", wait)?;
+            let lock = Lock::take(&path, "ws_open", wait)?;
             let meta = Meta {
                 name: name.clone(),
                 repo: repo.0.clone(),
@@ -167,9 +167,9 @@ impl Session {
         if !path.join(META).is_file() {
             return Err(Error::new(
                 "OUT_OF_SCOPE",
-                "Not a taskws workspace; run inside one or pass -C PATH",
+                "Not a loom workspace; run inside one or pass -C PATH",
             )
-            .recovery("cd <workspace> or pass -C <workspace> to taskws"));
+            .recovery("cd <workspace> or pass -C <workspace> to loom"));
         }
         let lock = Lock::take(&path, op, wait)?;
         let meta: Meta = decode(&fs::read_to_string(path.join(META))?)?;
@@ -208,7 +208,7 @@ impl Session {
         while let Some(i) = stack.iter().position(|r| r.commit_id == next) {
             let rev = stack.swap_remove(i);
             if rev.parents.len() != 1 {
-                return Err(Error::new("OUT_OF_SCOPE", "Task stack is not linear"));
+                return Err(Error::new("OUT_OF_SCOPE", "Workspace stack is not linear"));
             }
             ordered.push(rev);
             next = &ordered.last().unwrap().parents[0];
@@ -222,7 +222,7 @@ impl Session {
         {
             return Err(Error::new(
                 "OUT_OF_SCOPE",
-                "Task stack no longer descends from its recorded base",
+                "Workspace stack no longer descends from its recorded base",
             ));
         }
         // A landed prefix becomes the effective base, never a mutable revision.
@@ -288,7 +288,7 @@ impl Session {
         let view = self.view()?;
         if !allow_stale && view.base != view.main.commit_id {
             return Err(
-                Error::new("STALE_MAIN", "Main has moved since the task base")
+                Error::new("STALE_MAIN", "Main has moved since the workspace base")
                     .state(json!(self.state_for(&view)?))
                     .recovery("rebase"),
             );
@@ -392,7 +392,7 @@ impl Session {
                     Error::new("OUT_OF_SCOPE", "Workspace contains unlanded work")
                         .details(json!({"unlanded": true, "untracked": untracked}))
                         .state(json!(state))
-                        .recovery("task close --discard"),
+                        .recovery("ws close --discard"),
                 );
             }
         }
@@ -418,7 +418,7 @@ fn source_repo(path: &Path) -> Result<PathBuf> {
     Ok(root.0)
 }
 
-fn task_workspaces(repo: &Path) -> Result<Vec<(PathBuf, Meta)>> {
+fn workspace_list(repo: &Path) -> Result<Vec<(PathBuf, Meta)>> {
     let parent = repo
         .parent()
         .ok_or_else(|| Error::new("IO_FAILURE", "Repository has no parent directory"))?;
@@ -443,24 +443,24 @@ fn task_workspaces(repo: &Path) -> Result<Vec<(PathBuf, Meta)>> {
 }
 
 fn probe_lock(path: &Path) -> Result<Value> {
-    match Lock::take(path, "task_probe", Duration::ZERO) {
+    match Lock::take(path, "ws_probe", Duration::ZERO) {
         Ok(_lock) => Ok(Value::Null),
         Err(err) if err.code == "LOCKED" => Ok(err.details["holder"].clone()),
         Err(err) => Err(err),
     }
 }
 
-pub fn list_tasks(path: &Path) -> Result<Value> {
+pub fn list_workspaces(path: &Path) -> Result<Value> {
     let repo = source_repo(path)?;
     let mut rows = Vec::new();
-    for (ws, meta) in task_workspaces(&repo)? {
+    for (ws, meta) in workspace_list(&repo)? {
         let holder = probe_lock(&ws)?;
         let jj = Jj(ws.clone());
         let head = jj.one("@").ok();
         rows.push(json!({
             "name": meta.name,
             "path": ws,
-            "task": head.as_ref().map(|r| r.description.clone()),
+            "description": head.as_ref().map(|r| r.description.clone()),
             "empty": head.as_ref().map(|r| r.empty),
             "locked": holder,
         }));
@@ -468,12 +468,12 @@ pub fn list_tasks(path: &Path) -> Result<Value> {
     Ok(json!({"repo": repo, "workspaces": rows}))
 }
 
-pub fn gc_tasks(path: &Path) -> Result<Value> {
+pub fn gc_workspaces(path: &Path) -> Result<Value> {
     let repo = source_repo(path)?;
     let mut removed = Vec::new();
     let mut kept = Vec::new();
-    for (ws, meta) in task_workspaces(&repo)? {
-        let lock = match Lock::take(&ws, "task_gc", Duration::ZERO) {
+    for (ws, meta) in workspace_list(&repo)? {
+        let lock = match Lock::take(&ws, "ws_gc", Duration::ZERO) {
             Ok(lock) => lock,
             Err(err) if err.code == "LOCKED" => {
                 kept.push(json!({"name": meta.name, "path": ws, "reason": "locked", "holder": err.details["holder"].clone()}));
