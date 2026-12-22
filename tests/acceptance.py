@@ -30,7 +30,7 @@ def task(cwd, *args, code=0, env=None):
     return json.loads(run(cwd, BIN, *args, code=code, env=env))
 
 
-def read_lines(cwd, *args):
+def read_output(cwd, *args):
     out = run(cwd, BIN, "read", *args)
     try:
         json.loads(out)
@@ -39,10 +39,22 @@ def read_lines(cwd, *args):
     else:
         raise AssertionError(f"read must not return JSON: {out!r}")
     lines = []
+    marker = None
     for raw in out.splitlines():
+        if "|" not in raw:
+            assert marker is None and raw.startswith("... "), raw
+            marker = raw
+            continue
+        assert marker is None, raw
         number, sep, text = raw.partition("|")
         assert sep == "|" and number.isdigit(), raw
         lines.append({"number": int(number), "text": text})
+    return lines, marker
+
+
+def read_lines(cwd, *args):
+    lines, marker = read_output(cwd, *args)
+    assert marker is None, marker
     return lines
 
 
@@ -107,10 +119,11 @@ def mcp_test(repo):
         request(4, "tools/call", name="ws_open", arguments={"text": "MCP task"}),
         request(5, "tools/call", name="write", arguments={"path": "mcp.txt", "content": "via MCP\n"}),
         request(6, "tools/call", name="read", arguments={"path": "mcp.txt"}),
-        request(7, "tools/call", name="edit", arguments={"path": "mcp.txt", "hunks": [{"old": "via MCP", "new": "via MCP edited"}]}),
+        request(7, "tools/call", name="edit", arguments={"path": "mcp.txt", "hunks": [{"old": "via MCP", "new": "via MCP edited\nsecond"}]}),
         request(8, "tools/call", name="read", arguments={"path": "mcp.txt"}),
-        request(9, "tools/call", name="grep", arguments={"pattern": "via MCP", "path": "mcp.txt"}),
-        request(10, "tools/call", name="ws_close", arguments={"discard": True}),
+        request(9, "tools/call", name="read", arguments={"path": "mcp.txt", "offset": 1, "limit": 1}),
+        request(10, "tools/call", name="grep", arguments={"pattern": "via MCP", "path": "mcp.txt"}),
+        request(11, "tools/call", name="ws_close", arguments={"discard": True}),
     ]
     wire = "".join(json.dumps(r) + "\n" for r in requests)
     cmd = [BIN, "mcp", "--repo", str(repo)]
@@ -119,7 +132,7 @@ def mcp_test(repo):
     print(p.stdout, end="")
     assert p.returncode == 0 and not p.stderr, p
     replies = [json.loads(line) for line in p.stdout.splitlines()]
-    assert [r["id"] for r in replies] == list(range(1, 11))
+    assert [r["id"] for r in replies] == list(range(1, 12))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
     assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep log diff new describe squash split rebase abandon restore tamper".split()
@@ -128,11 +141,13 @@ def mcp_test(repo):
     assert replies[5]["result"]["structuredContent"] == "1|via MCP\n"
     assert replies[5]["result"]["content"][0]["text"] == "1|via MCP\n"
     assert replies[6]["result"]["isError"] is False
-    assert replies[7]["result"]["content"][0]["text"] == "1|via MCP edited\n"
+    assert replies[7]["result"]["content"][0]["text"] == "1|via MCP edited\n2|second\n"
     assert replies[8]["result"]["isError"] is False
-    assert replies[8]["result"]["content"][0]["text"] == "mcp.txt:1|via MCP edited\n"
-    assert replies[8]["result"]["structuredContent"] == "mcp.txt:1|via MCP edited\n"
-    assert replies[9]["result"]["structuredContent"]["closed"]
+    assert replies[8]["result"]["structuredContent"] == "1|via MCP edited\n... 1 more lines; next offset 2\n"
+    assert replies[8]["result"]["content"][0]["text"] == "1|via MCP edited\n... 1 more lines; next offset 2\n"
+    assert replies[9]["result"]["content"][0]["text"] == "mcp.txt:1|via MCP edited\n"
+    assert replies[9]["result"]["structuredContent"] == "mcp.txt:1|via MCP edited\n"
+    assert replies[10]["result"]["structuredContent"]["closed"]
     assert not Path(replies[3]["result"]["structuredContent"]["path"]).exists()
     print(f"$ {shlex.join(cmd)} # interactive MCP lock check", flush=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
@@ -305,10 +320,12 @@ def edit_test(root):
         {"number": 3, "text": "alpha"},
         {"number": 4, "text": "beta"},
     ]
-    assert read_lines(ws, "file.txt", "--offset", "2", "--limit", "2") == [
+    truncated, marker = read_output(ws, "file.txt", "--offset", "2", "--limit", "2")
+    assert truncated == [
         {"number": 2, "text": "beta"},
         {"number": 3, "text": "alpha"},
     ]
+    assert marker == "... 1 more lines; next offset 4"
 
     hunks = json.dumps([{"old": "beta\nalpha", "new": "beta\nALPHA"}])
     print(f"$ {BIN} edit file.txt <<'JSON'\n{hunks}\nJSON", flush=True)

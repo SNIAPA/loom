@@ -30,7 +30,10 @@ Do not modify a workspace concurrently outside the tool.
 
 `read PATH [--offset N] [--limit N]` prints plain text lines as `N|TEXT`
 (one-based line number, `|` separator, the line's trailing newline stripped),
-up to 2000 lines without `--limit`; it does not return JSON. `write PATH CONTENT` creates or
+up to 2000 lines without `--limit`; it does not return JSON. When lines remain
+after the returned window, one extra plain line `... R more lines; next offset M`
+follows the last `N|TEXT` line, where `R` is the number of remaining lines and
+`M` is the first line not shown. `write PATH CONTENT` creates or
 overwrites a file. `remove PATH` deletes a file.
 
 `edit PATH HUNKS` takes a JSON array of hunks. A hunk is either
@@ -80,7 +83,7 @@ stdout carries only responses. Call `initialize`, then `tools/list` to get the
 argument schemas. `tools/call` with `ws_open` binds the connection to a new
 workspace and holds its lock until `ws_close` or process exit. Results and
 operation errors are returned in `structuredContent` and as text; `read` text is
-plain `N|TEXT`, other results are JSON. EOF
+plain `N|TEXT` plus any truncation marker, other results are JSON. EOF
 releases the lock but does not close the workspace; use the CLI to resume it.
 
 ## Verification

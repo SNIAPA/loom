@@ -334,7 +334,7 @@ pub static OPS: &[Op] = &[
     op!(
         "read",
         "read",
-        "Read numbered UTF-8 lines as N|TEXT plain text, up to 2000 lines by default",
+        "Read numbered UTF-8 lines as N|TEXT plain text, up to 2000 lines by default, with a trailing ... more lines; next offset N marker when truncated",
         [
             pos("path", Text, true),
             flag("offset", Positive, false),

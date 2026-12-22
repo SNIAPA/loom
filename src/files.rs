@@ -86,14 +86,21 @@ fn line_text(line: &str) -> &str {
 pub fn read(session: &Session, path: &str, offset: usize, limit: usize) -> Result {
     let file = resolve(&session.path, path)?;
     let content = text(&file)?;
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let total = lines.len();
+    let start = offset - 1;
+    let mut returned = 0;
     let mut out = String::new();
-    for (i, line) in content
-        .split_inclusive('\n')
-        .enumerate()
-        .skip(offset - 1)
-        .take(limit)
-    {
+    for (i, line) in lines.iter().enumerate().skip(start).take(limit) {
         out.push_str(&format!("{}|{}\n", i + 1, line_text(line)));
+        returned += 1;
+    }
+    if start + returned < total {
+        let remaining = total - (start + returned);
+        out.push_str(&format!(
+            "... {remaining} more lines; next offset {}\n",
+            offset + returned
+        ));
     }
     Ok(json!(out))
 }

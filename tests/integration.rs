@@ -334,7 +334,13 @@ fn edit_search_replace_and_insert() {
     assert!(!read.contains("hash"), "{read}");
     assert!(serde_json::from_str::<serde_json::Value>(&read).is_err());
     let windowed = ok(run(BIN, &ws, &["read", "file.txt", "--offset", "2", "--limit", "2"]));
-    assert_eq!(windowed, "2|beta\n3|alpha\n");
+    assert_eq!(
+        windowed,
+        "2|beta\n3|alpha\n... 1 more lines; next offset 4\n"
+    );
+    let to_end = ok(run(BIN, &ws, &["read", "file.txt", "--offset", "2", "--limit", "3"]));
+    assert_eq!(to_end, "2|beta\n3|alpha\n4|beta\n");
+    assert_eq!(ok(run(BIN, &ws, &["read", "file.txt", "--offset", "5"])), "");
 
     ok(edit(r#"[{"old":"beta\nalpha","new":"beta\nALPHA"}]"#));
     assert_eq!(content("file.txt"), "alpha\nbeta\nALPHA\nbeta\n");
