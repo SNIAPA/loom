@@ -171,7 +171,11 @@ fn replace(file: &Path, bytes: &[u8], create: bool) -> Result<()> {
     result.map_err(Into::into)
 }
 
-fn apply(session: &Session, track: Option<&str>, action: impl FnOnce() -> Result<()>) -> Result {
+fn apply(
+    session: &mut Session,
+    track: Option<&str>,
+    action: impl FnOnce() -> Result<()>,
+) -> Result {
     session.pending(track.map(str::to_owned))?;
     if let Err(err) = action() {
         if err.applied != "unknown" {
@@ -186,6 +190,8 @@ fn apply(session: &Session, track: Option<&str>, action: impl FnOnce() -> Result
                 .run(["file", "track", "--include-ignored", "--", &fileset(path)])?;
         }
         session.jj.snapshot()?;
+        let head = session.jj.one("@")?.commit_id;
+        session.record_head(&head)?;
         let state = session.mutation_state()?;
         session.clear_pending()?;
         Ok(state)
@@ -199,7 +205,7 @@ fn prepare(session: &Session) -> Result<()> {
     session.guard_rewrite(&view, head)
 }
 
-pub fn write(session: &Session, path: &str, content: &str, expected: Option<&str>) -> Result {
+pub fn write(session: &mut Session, path: &str, content: &str, expected: Option<&str>) -> Result {
     let file = resolve(&session.path, path)?;
     prepare(session)?;
     let actual = current(&file)?;
@@ -215,7 +221,7 @@ pub fn write(session: &Session, path: &str, content: &str, expected: Option<&str
     })
 }
 
-pub fn remove(session: &Session, path: &str, expected: &str) -> Result {
+pub fn remove(session: &mut Session, path: &str, expected: &str) -> Result {
     let file = resolve(&session.path, path)?;
     prepare(session)?;
     let actual = current(&file)?;
@@ -233,7 +239,7 @@ pub struct Hunk {
     pub content: String,
 }
 
-pub fn edit(session: &Session, path: &str, hunks: Vec<Hunk>) -> Result {
+pub fn edit(session: &mut Session, path: &str, hunks: Vec<Hunk>) -> Result {
     let file = resolve(&session.path, path)?;
     prepare(session)?;
     if ordinary(&file.disk)?.is_none() {

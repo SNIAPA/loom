@@ -244,12 +244,13 @@ impl Op {
     pub fn invoke(&self, ctx: &mut Context, args: &Value) -> Result {
         self.validate(args)?;
         if needs_session(self.name) {
-            ctx.session
-                .as_mut()
-                .ok_or_else(|| {
-                    Error::new("OUT_OF_SCOPE", "No workspace is bound").recovery("ws_open")
-                })?
-                .mark(self.name)?;
+            let session = ctx.session.as_mut().ok_or_else(|| {
+                Error::new("OUT_OF_SCOPE", "No workspace is bound").recovery("ws_open")
+            })?;
+            session.mark(self.name)?;
+            if !matches!(self.name, "tamper" | "ws_status") {
+                session.check_tampered()?;
+            }
         }
         (self.handler)(ctx, args)
     }
@@ -291,7 +292,7 @@ pub static OPS: &[Op] = &[
         "ws status",
         "Snapshot and reconcile the bound workspace",
         [],
-        |c, _| Ok(json!(c.session.as_ref().unwrap().reconcile()?))
+        |c, _| Ok(json!(c.session.as_mut().unwrap().reconcile()?))
     ),
     op!(
         "ws_close",
@@ -340,7 +341,7 @@ pub static OPS: &[Op] = &[
         "Atomically replace lines using hashes from read; CLI reads hunks JSON from stdin when omitted",
         [pos("path", Text, true), pos("hunks", Hunks, true)],
         |c, a| files::edit(
-            c.session.as_ref().unwrap(),
+            c.session.as_mut().unwrap(),
             s(a, "path", ""),
             serde_json::from_value(a["hunks"].clone()).unwrap()
         )
@@ -355,7 +356,7 @@ pub static OPS: &[Op] = &[
             flag("expected_hash", Text, false)
         ],
         |c, a| files::write(
-            c.session.as_ref().unwrap(),
+            c.session.as_mut().unwrap(),
             s(a, "path", ""),
             s(a, "content", ""),
             a["expected_hash"].as_str()
@@ -367,7 +368,7 @@ pub static OPS: &[Op] = &[
         "Remove a file with its expected hash",
         [pos("path", Text, true), flag("expected_hash", Text, true)],
         |c, a| files::remove(
-            c.session.as_ref().unwrap(),
+            c.session.as_mut().unwrap(),
             s(a, "path", ""),
             s(a, "expected_hash", "")
         )
@@ -496,5 +497,12 @@ pub static OPS: &[Op] = &[
             s(a, "revision", "@"),
             &paths(a)
         )
+    ),
+    op!(
+        "tamper",
+        "tamper",
+        "Show changes made outside loom, or restore the workspace to its recorded head",
+        [flag("restore", Bool, false)],
+        |c, a| c.session.as_mut().unwrap().tamper(a["restore"] == true)
     ),
 ];

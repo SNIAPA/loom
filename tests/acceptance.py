@@ -38,6 +38,10 @@ def revision(cwd, rev, field="commit_id"):
     return jj(cwd, "log", "--no-graph", "-r", rev, "-T", field).strip()
 
 
+def meta_head(ws):
+    return json.loads((ws / ".jj" / "loom.json").read_text())["head"]
+
+
 def lock_test(ws, root):
     # Pause the first mutation inside jj after loom has acquired its flock.
     real_jj = subprocess.check_output(["which", "jj"], text=True).strip()
@@ -99,7 +103,7 @@ def mcp_test(repo):
     assert [r["id"] for r in replies] == list(range(1, 8))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep log diff new describe squash split rebase abandon restore".split()
+    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep log diff new describe squash split rebase abandon restore tamper".split()
     assert replies[2]["result"]["structuredContent"]["code"] == "OUT_OF_SCOPE"
     assert replies[4]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
     assert replies[5]["result"]["structuredContent"]["lines"][0]["text"] == "via MCP"
@@ -150,6 +154,83 @@ def snapshot_recovery_test(repo, root):
     task(ws, "ws", "close", "--discard")
 
 
+def tamper_test(root):
+    repo = root / "tamper-repo"
+    repo.mkdir()
+    jj(repo, "git", "init", "--colocate")
+    (repo / ".gitignore").write_text("target/\n")
+    jj(repo, "util", "snapshot")
+    jj(repo, "bookmark", "create", "main", "-r", "@")
+    ws = Path(task(repo, "ws", "open", "Tamper task")["path"])
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is False and status["paths"] == []
+    assert meta_head(ws) == revision(ws, "@")
+
+    # Ignored paths created by a shell are not tampering.
+    (ws / "target").mkdir()
+    (ws / "target" / "x").write_text("build output\n")
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is False and status["paths"] == []
+    task(ws, "write", "notes.txt", "one\n")
+    recorded = meta_head(ws)
+    assert recorded == revision(ws, "@")
+
+    # External edit.
+    (ws / "notes.txt").write_text("tampered\n")
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is True and status["paths"] == ["notes.txt"]
+    err = task(ws, "read", "notes.txt", code=1)
+    assert err["code"] == "TAMPERED" and err["applied"] is False
+    assert err["details"]["expected"] == recorded
+    assert err["details"]["actual"] == revision(ws, "@")
+    assert err["details"]["paths"] == ["notes.txt"]
+    assert "loom tamper --restore" in err["recovery"]
+    for args, kwargs in [
+        (("write", "blocked.txt", "x"), {}),
+        (("edit", "notes.txt", json.dumps([{"line": 1, "hashes": ["x"], "content": "y\n"}])), {}),
+        (("grep", "tampered"), {}),
+        (("log",), {}),
+        (("diff",), {}),
+        (("new",), {}),
+        (("ws", "close", "--discard"), {}),
+        (("ws", "gc"), {}),
+    ]:
+        assert task(ws, *args, code=1, **kwargs)["code"] == "TAMPERED", args
+    assert not (ws / "blocked.txt").exists()
+
+    shown = task(ws, "tamper")
+    assert shown["tampered"] is True and shown["expected"] == recorded
+    assert shown["paths"] == ["notes.txt"]
+    assert "+tampered" in shown["diff"]
+    assert (ws / "notes.txt").read_text() == "tampered\n"
+    assert meta_head(ws) == recorded
+
+    restored = task(ws, "tamper", "--restore")
+    assert restored["restored"] == ["notes.txt"]
+    assert (ws / "notes.txt").read_text() == "one\n"
+    assert meta_head(ws) == revision(ws, "@")
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is False and status["paths"] == []
+    assert task(ws, "read", "notes.txt")["lines"][0]["text"] == "one"
+    task(ws, "write", "after.txt", "normal\n")
+
+    # External add and delete.
+    (ws / "added.txt").write_text("new\n")
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is True and status["paths"] == ["added.txt"]
+    assert task(ws, "tamper", "--restore")["restored"] == ["added.txt"]
+    assert not (ws / "added.txt").exists()
+    (ws / "notes.txt").unlink()
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is True and status["paths"] == ["notes.txt"]
+    assert task(ws, "tamper", "--restore")["restored"] == ["notes.txt"]
+    assert (ws / "notes.txt").read_text() == "one\n"
+    assert task(ws, "ws", "status")["tampered"] is False
+    task(ws, "write", "final.txt", "done\n")
+    task(ws, "ws", "close", "--discard")
+    assert not ws.exists()
+
+
 def conflict_test(root):
     repo = root / "non-colocated"
     repo.mkdir()
@@ -175,6 +256,8 @@ def acceptance(root):
     repo = root / "repo"
     repo.mkdir()
     jj(repo, "git", "init", "--colocate")
+    (repo / "escape").symlink_to(root)
+    jj(repo, "util", "snapshot")
     jj(repo, "bookmark", "create", "main", "-r", "@")
     opened = task(root, "ws", "open", "Acceptance task", "--repo", str(repo))
     ws = Path(opened["path"])
@@ -184,6 +267,7 @@ def acceptance(root):
 
     created = task(ws, "write", "a.txt", "first\nsecond\n")
     assert created["checkpoint"] == revision(ws, "@") != opened["checkpoint"]
+    assert meta_head(ws) == created["checkpoint"]
     assert "+second" in jj(ws, "diff", "--git")
     before = task(ws, "read", "a.txt")
     assert [l["number"] for l in before["lines"]] == [1, 2]
@@ -198,9 +282,7 @@ def acceptance(root):
     assert err["code"] == "DRIFT" and err["details"]["failed_hunks"] == [1]
     assert (ws / "a.txt").read_text() == "first\nupdated\n"
     assert task(ws, "read", "../repo/a.txt", code=1)["code"] == "ESCAPE"
-    (ws / "escape").symlink_to(repo)
     assert task(ws, "write", "escape/fail", "x", code=1)["code"] == "ESCAPE"
-    (ws / "escape").unlink()
     assert task(ws, "grep", "updated")["matches"][0]["number"] == 2
     assert task(ws, "list", ".", "--depth", "1")["entries"][0]["path"] == "a.txt"
     assert task(ws, "write", "a.txt", "wrong", code=1)["code"] == "DRIFT"
@@ -256,6 +338,7 @@ def acceptance(root):
     mcp_test(repo)
     snapshot_recovery_test(repo, root)
     conflict_test(root)
+    tamper_test(root)
 
 
 with tempfile.TemporaryDirectory(prefix="loom-acceptance-") as directory:

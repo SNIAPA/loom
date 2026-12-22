@@ -148,6 +148,174 @@ fn usage_errors_carry_syntax() {
     );
 }
 
+fn parsed(out: Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid JSON ({err}): {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn accepted(out: String) -> serde_json::Value {
+    serde_json::from_str(&out).unwrap_or_else(|err| panic!("invalid JSON ({err}): {out}"))
+}
+
+fn meta_head(ws: &Path) -> String {
+    let raw = fs::read_to_string(ws.join(".jj/loom.json")).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    meta["head"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn tamper_detection_and_restore() {
+    let f = Fixture::new();
+    fs::write(f.repo.join(".gitignore"), "target/\n").unwrap();
+    jj(&f.repo, &["util", "snapshot"]);
+    jj(&f.repo, &["bookmark", "move", "main", "--to", "@"]);
+    let (ws, _path) = open(&f, "Tamper task");
+    let head = |ws: &Path| jj(ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
+    assert_eq!(meta_head(&ws), head(&ws));
+
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+    assert_eq!(status["paths"], serde_json::json!([]));
+
+    // Ignored paths written by a shell are not tampering.
+    fs::create_dir_all(ws.join("target")).unwrap();
+    fs::write(ws.join("target/x"), "build output").unwrap();
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+    assert!(status["paths"].as_array().unwrap().is_empty());
+
+    let before = accepted(ok(run(BIN, &ws, &["write", "notes.txt", "one\n"])));
+    let recorded = before["commit_id"].as_str().unwrap().to_owned();
+    assert_eq!(meta_head(&ws), recorded);
+    assert_eq!(recorded, head(&ws));
+
+    // External edit.
+    fs::write(ws.join("notes.txt"), "tampered\n").unwrap();
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], true);
+    assert_eq!(status["paths"], serde_json::json!(["notes.txt"]));
+
+    let refused = run(BIN, &ws, &["read", "notes.txt"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let err = parsed(refused);
+    assert_eq!(err["code"], "TAMPERED");
+    assert_eq!(err["applied"], false);
+    assert_eq!(err["details"]["expected"], recorded.as_str());
+    assert_eq!(err["details"]["actual"], head(&ws).as_str());
+    assert_eq!(err["details"]["paths"], serde_json::json!(["notes.txt"]));
+    assert!(err["recovery"].as_str().unwrap().contains("loom tamper --restore"));
+
+    let hunks = r#"[{"line":1,"hashes":["x"],"content":"y\n"}]"#;
+    let attempts: &[&[&str]] = &[
+        &["edit", "notes.txt", hunks],
+        &["write", "blocked.txt", "x"],
+        &["read", "notes.txt"],
+        &["remove", "notes.txt", "--expected-hash", "abc"],
+        &["grep", "tampered"],
+        &["list", "."],
+        &["log"],
+        &["diff"],
+        &["new"],
+        &["describe", "x"],
+        &["squash"],
+        &["split", r#"["notes.txt"]"#],
+        &["rebase"],
+        &["abandon"],
+        &["restore", "base", "--paths", r#"["notes.txt"]"#],
+        &["ws", "close", "--discard"],
+        &["ws", "gc"],
+    ];
+    for args in attempts {
+        let out = run(BIN, &ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(parsed(out)["code"], "TAMPERED", "{args:?}");
+    }
+    assert!(!ws.join("blocked.txt").exists());
+
+    // tamper without --restore shows the diff and changes nothing.
+    let shown = accepted(ok(run(BIN, &ws, &["tamper"])));
+    assert_eq!(shown["tampered"], true);
+    assert_eq!(shown["expected"], recorded.as_str());
+    assert_eq!(shown["paths"], serde_json::json!(["notes.txt"]));
+    assert!(
+        shown["diff"].as_str().unwrap().contains("+tampered"),
+        "{shown}"
+    );
+    assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "tampered\n");
+    assert_eq!(meta_head(&ws), recorded);
+
+    let restored = accepted(ok(run(BIN, &ws, &["tamper", "--restore"])));
+    assert_eq!(restored["restored"], serde_json::json!(["notes.txt"]));
+    assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "one\n");
+    assert_eq!(meta_head(&ws), head(&ws));
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+    assert_eq!(status["paths"], serde_json::json!([]));
+    assert!(ok(run(BIN, &ws, &["read", "notes.txt"])).contains("one"));
+    ok(run(BIN, &ws, &["write", "after.txt", "normal\n"]));
+
+    // External add.
+    fs::write(ws.join("added.txt"), "new\n").unwrap();
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], true);
+    assert_eq!(status["paths"], serde_json::json!(["added.txt"]));
+    let restored = accepted(ok(run(BIN, &ws, &["tamper", "--restore"])));
+    assert_eq!(restored["restored"], serde_json::json!(["added.txt"]));
+    assert!(!ws.join("added.txt").exists());
+
+    // External delete.
+    fs::remove_file(ws.join("notes.txt")).unwrap();
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], true);
+    assert_eq!(status["paths"], serde_json::json!(["notes.txt"]));
+    let restored = accepted(ok(run(BIN, &ws, &["tamper", "--restore"])));
+    assert_eq!(restored["restored"], serde_json::json!(["notes.txt"]));
+    assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "one\n");
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+    assert!(status["paths"].as_array().unwrap().is_empty());
+    ok(run(BIN, &ws, &["write", "final.txt", "done\n"]));
+    assert_eq!(meta_head(&ws), head(&ws));
+}
+
+#[test]
+fn clean_operations_record_head() {
+    let f = Fixture::new();
+    let (ws, _path) = open(&f, "Head tracking");
+    assert_eq!(
+        meta_head(&ws),
+        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+    );
+    ok(run(BIN, &ws, &["write", "a.txt", "one\ntwo\n"]));
+    assert_eq!(
+        meta_head(&ws),
+        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+    );
+    ok(run(BIN, &ws, &["new", "Second"]));
+    assert_eq!(
+        meta_head(&ws),
+        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+    );
+    ok(run(BIN, &ws, &["write", "b.txt", "x\n"]));
+    ok(run(BIN, &ws, &["describe", "Renamed"]));
+    assert_eq!(
+        meta_head(&ws),
+        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+    );
+    ok(run(BIN, &ws, &["squash"]));
+    assert_eq!(
+        meta_head(&ws),
+        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+    );
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+}
+
 #[test]
 fn gc_removes_only_empty_unlocked_workspaces() {
     let f = Fixture::new();
