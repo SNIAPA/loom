@@ -106,6 +106,10 @@ pub fn needs_session(name: &str) -> bool {
     !matches!(name, "ws_open" | "ws_list" | "ws_gc")
 }
 
+pub fn needs_commit(name: &str) -> bool {
+    matches!(name, "edit" | "write" | "remove" | "mkdir" | "move" | "copy")
+}
+
 pub struct Op {
     pub name: &'static str,
     pub cli: &'static str,
@@ -248,6 +252,9 @@ impl Op {
             session.mark(self.name)?;
             if !matches!(self.name, "tamper" | "ws_status") {
                 session.check_tampered()?;
+            }
+            if needs_commit(self.name) {
+                session.require_commit()?;
             }
         }
         (self.handler)(ctx, args)
@@ -396,5 +403,60 @@ pub static OPS: &[Op] = &[
         "Show changes made outside loom, or restore them from the recorded working copy",
         [flag("restore", Bool, false)],
         |c, a| c.session.as_mut().unwrap().tamper(a["restore"] == true)
+    ),
+    op!(
+        "mkdir",
+        "mkdir",
+        "Create a directory and its parents inside the workspace",
+        [pos("path", Text, true)],
+        |c, a| files::mkdir(c.session.as_mut().unwrap(), s(a, "path", ""))
+    ),
+    op!(
+        "move",
+        "move",
+        "Move a file or directory, creating destination parents and refusing an existing destination",
+        [pos("src", Text, true), pos("dst", Text, true)],
+        |c, a| files::move_path(
+            c.session.as_mut().unwrap(),
+            s(a, "src", ""),
+            s(a, "dst", "")
+        )
+    ),
+    op!(
+        "copy",
+        "copy",
+        "Copy a file or directory recursively, creating destination parents and refusing an existing destination",
+        [pos("src", Text, true), pos("dst", Text, true)],
+        |c, a| files::copy(
+            c.session.as_mut().unwrap(),
+            s(a, "src", ""),
+            s(a, "dst", "")
+        )
+    ),
+    op!(
+        "begin",
+        "begin",
+        "Open a commit by describing the working-copy commit with a message",
+        [pos("message", Text, true)],
+        |c, a| {
+            let message = s(a, "message", "");
+            if message.trim().is_empty() {
+                return Err(usage("Message must not be empty"));
+            }
+            c.session.as_mut().unwrap().begin(message)
+        }
+    ),
+    op!(
+        "close",
+        "close",
+        "Close the open commit, optionally amending its description, and start a fresh empty commit",
+        [pos("message", Text, false)],
+        |c, a| {
+            let message = a.get("message").and_then(Value::as_str);
+            if message.is_some_and(|m| m.trim().is_empty()) {
+                return Err(usage("Message must not be empty"));
+            }
+            c.session.as_mut().unwrap().finish(message)
+        }
     ),
 ];

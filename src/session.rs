@@ -427,6 +427,49 @@ impl Session {
         }))
     }
 
+    fn open_message(&self) -> Result<Option<String>> {
+        let head = self.jj.one("@")?;
+        let message = head.description.trim().to_owned();
+        Ok((!message.is_empty()).then_some(message))
+    }
+
+    pub fn require_commit(&self) -> Result<()> {
+        let head = self.jj.one("@")?;
+        if head.description.trim().is_empty() {
+            return Err(Error::new("NO_COMMIT", "No commit is open")
+                .details(json!({"commit_id": head.commit_id}))
+                .recovery("call begin <message> first"));
+        }
+        Ok(())
+    }
+
+    pub fn begin(&mut self, message: &str) -> Result {
+        self.prepare(false)?;
+        if let Some(open) = self.open_message()? {
+            return Err(Error::new("CONFLICT", "A commit is already open")
+                .details(json!({"message": open}))
+                .recovery("close the open commit first"));
+        }
+        self.jj.run(["describe", "-m", message])?;
+        self.jj.snapshot().map_err(|err| err.unknown())?;
+        self.mutation_state()
+    }
+
+    pub fn finish(&mut self, message: Option<&str>) -> Result {
+        self.prepare(false)?;
+        if self.open_message()?.is_none() {
+            return Err(Error::new("NO_COMMIT", "No commit is open")
+                .recovery("call begin <message> first"));
+        }
+        if let Some(message) = message {
+            self.jj.run(["describe", "-m", message])?;
+        }
+        self.jj.snapshot().map_err(|err| err.unknown())?;
+        self.jj.run(["new"])?;
+        self.jj.snapshot().map_err(|err| err.unknown())?;
+        self.mutation_state()
+    }
+
     pub fn prepare(&self, allow_stale: bool) -> Result<View> {
         self.check_tampered()?;
         let view = self.view()?;

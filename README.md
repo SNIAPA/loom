@@ -1,7 +1,7 @@
 # loom
 
 `loom` creates a sibling jj workspace for each change. The CLI and the MCP
-stdio server expose the same 12 operations; results are JSON except `read` and
+stdio server expose the same 17 operations; results are JSON except `read` and
 `grep`. Requires Linux, Rust 1.89 or newer, and a recent `jj` with
 `jj util snapshot` (tested on 0.47.1). The source repo must have an
 unambiguous local `main` bookmark.
@@ -40,7 +40,14 @@ up to 2000 lines without `--limit`; it does not return JSON. When lines remain
 after the returned window, one extra plain line `... R more lines; next offset M`
 follows the last `N|TEXT` line, where `R` is the number of remaining lines and
 `M` is the first line not shown. `write PATH CONTENT` creates or
-overwrites a file. `remove PATH` deletes a file.
+overwrites a file. `remove PATH` deletes a file. `mkdir PATH` creates a
+directory and any missing parents and succeeds when the directory already
+exists; it refuses an existing non-directory. `move SRC DST` moves or renames a
+file or directory and `copy SRC DST` copies a file or a directory recursively;
+both create the destination parents, refuse a missing source, refuse an
+existing destination (nothing is overwritten or removed), and refuse a
+destination inside the source directory. Every path argument must stay inside
+the workspace.
 
 `edit PATH HUNKS` takes a JSON array of hunks. A hunk is either
 `{"old": "...", "new": "..."}` with an optional `"replace_all": true`, or
@@ -62,9 +69,25 @@ PATTERN is a Rust regex (no lookaround or backreferences), limited to 100
 matches by default; `--ignore-case` enables case-insensitive matching, and an
 invalid regex fails with `USAGE`. No matches produce empty output.
 
-File mutations snapshot into the current jj change. Use plain `jj new` to
-start a new change. The returned `checkpoint` is the working-copy commit ID,
-not a bookmark.
+File mutations snapshot into the current jj change. The `checkpoint` returned
+by a successful mutation is the working-copy commit ID, not a bookmark.
+
+## Commit gate
+
+`begin MESSAGE` describes the working-copy commit `@` with MESSAGE and
+snapshots; it fails with `CONFLICT` and the open message in `details` when `@`
+is already described. `close [MESSAGE]` requires a described `@`, amends its
+description when MESSAGE is given, snapshots, and runs `jj new` so `@` becomes
+a fresh empty undescribed commit; a described commit with no file changes can
+be closed. `close` fails with `NO_COMMIT` when nothing is open.
+
+While no commit is open (`@` has no description), every mutating operation
+(`edit`, `write`, `remove`, `mkdir`, `move`, `copy`) fails with `NO_COMMIT` and
+recovery `call begin <message> first`. Read-only operations (`read`, `list`,
+`grep`, `ws status`, `tamper`) and `begin`/`close` still work; all operations
+remain listed by the MCP server. `ws open` describes its new working-copy
+commit with the workspace text, so a freshly opened workspace starts with an
+open commit. Plain `jj` history commands remain available in the workspace.
 
 ## Workspaces and tamper detection
 

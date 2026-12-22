@@ -135,7 +135,7 @@ def mcp_test(repo):
     assert [r["id"] for r in replies] == list(range(1, 12))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep tamper".split()
+    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep tamper mkdir move copy begin close".split()
     assert replies[2]["result"]["structuredContent"]["code"] == "OUT_OF_SCOPE"
     assert replies[4]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
     assert replies[5]["result"]["structuredContent"] == "1|via MCP\n"
@@ -398,6 +398,135 @@ def edit_test(root):
     task(ws, "ws", "close", "--discard")
 
 
+def commit_gate_test(root):
+    repo = root / "gate-repo"
+    repo.mkdir()
+    jj(repo, "git", "init", "--colocate")
+    jj(repo, "util", "snapshot")
+    jj(repo, "bookmark", "create", "main", "-r", "@")
+    ws = Path(task(repo, "ws", "open", "Gate task")["path"])
+    task(ws, "write", "seed.txt", "seed\n")
+
+    err = task(ws, "begin", "Another task", code=1)
+    assert err["code"] == "CONFLICT" and err["details"]["message"] == "Gate task"
+    task(ws, "close", "Closed message")
+    assert revision(ws, "@", "description").strip() == ""
+    assert revision(ws, "@-", "description").strip() == "Closed message"
+    assert (ws / "seed.txt").read_text() == "seed\n"
+
+    err = task(ws, "close", code=1)
+    assert err["code"] == "NO_COMMIT" and err["recovery"] == "call begin <message> first"
+    assert task(ws, "close", "Late message", code=1)["code"] == "NO_COMMIT"
+
+    for command in [
+        ("write", "blocked.txt", "x"),
+        ("edit", "seed.txt", json.dumps([{"old": "seed", "new": "SEED"}])),
+        ("remove", "seed.txt"),
+        ("mkdir", "blocked-dir"),
+        ("move", "seed.txt", "moved.txt"),
+        ("copy", "seed.txt", "copied.txt"),
+    ]:
+        err = task(ws, *command, code=1)
+        assert err["code"] == "NO_COMMIT", command
+        assert err["recovery"] == "call begin <message> first", command
+    assert not (ws / "blocked.txt").exists() and not (ws / "blocked-dir").exists()
+    assert not (ws / "moved.txt").exists() and not (ws / "copied.txt").exists()
+    assert (ws / "seed.txt").read_text() == "seed\n"
+
+    # Read-only operations stay available without an open commit.
+    assert read_lines(ws, "seed.txt") == [{"number": 1, "text": "seed"}]
+    assert task(ws, "list", ".")["entries"]
+    assert run(ws, BIN, "grep", "seed") == "seed.txt:1|seed\n"
+    assert task(ws, "ws", "status")["tampered"] is False
+    assert task(ws, "tamper")["tampered"] is False
+
+    started = task(ws, "begin", "First task")
+    assert started["commit_id"] == revision(ws, "@")
+    assert revision(ws, "@", "description").strip() == "First task"
+    err = task(ws, "begin", "Second task", code=1)
+    assert err["code"] == "CONFLICT" and err["details"]["message"] == "First task"
+    assert revision(ws, "@", "description").strip() == "First task"
+
+    # A described commit with no file changes can be closed.
+    task(ws, "close")
+    assert revision(ws, "@", "description").strip() == ""
+    assert revision(ws, "@-", "description").strip() == "First task"
+    assert task(ws, "begin", "  ", code=2)["code"] == "USAGE"
+    task(ws, "ws", "close", "--discard")
+
+
+def file_ops_test(root):
+    repo = root / "ops-repo"
+    repo.mkdir()
+    jj(repo, "git", "init", "--colocate")
+    (repo / "escape").symlink_to(root)
+    jj(repo, "util", "snapshot")
+    jj(repo, "bookmark", "create", "main", "-r", "@")
+    ws = Path(task(repo, "ws", "open", "File ops task")["path"])
+
+    task(ws, "mkdir", "dir/sub")
+    assert (ws / "dir/sub").is_dir()
+    task(ws, "mkdir", "dir/sub")
+    assert (ws / "dir/sub").is_dir()
+    task(ws, "write", "dir/sub/file.txt", "data\n")
+    assert task(ws, "mkdir", "dir/sub/file.txt", code=1)["code"] == "IO_FAILURE"
+    for path in ["../outside", "/tmp/outside", "escape/new"]:
+        assert task(ws, "mkdir", path, code=1)["code"] == "ESCAPE", path
+
+    task(ws, "move", "dir/sub/file.txt", "moved/inner/file.txt")
+    assert not (ws / "dir/sub/file.txt").exists()
+    assert (ws / "moved/inner/file.txt").read_text() == "data\n"
+    task(ws, "write", "other.txt", "other\n")
+
+    for command in [
+        ("move", "moved/inner/file.txt", "other.txt"),
+        ("copy", "moved/inner/file.txt", "other.txt"),
+        ("move", "moved", "other.txt"),
+        ("copy", "moved", "other.txt"),
+    ]:
+        err = task(ws, *command, code=1)
+        assert err["code"] == "CONFLICT" and err["details"]["path"] == "other.txt", command
+    assert (ws / "moved/inner/file.txt").read_text() == "data\n"
+    assert (ws / "other.txt").read_text() == "other\n"
+
+    for command in [("move", "absent.txt", "x.txt"), ("copy", "absent.txt", "x.txt")]:
+        assert task(ws, *command, code=1)["code"] == "IO_FAILURE", command
+    for command in [
+        ("move", "other.txt", "../escaped.txt"),
+        ("copy", "other.txt", "../escaped.txt"),
+        ("move", "other.txt", "/tmp/escaped.txt"),
+        ("copy", "other.txt", "/tmp/escaped.txt"),
+        ("move", "other.txt", "escape/escaped.txt"),
+        ("copy", "other.txt", "escape/escaped.txt"),
+    ]:
+        assert task(ws, *command, code=1)["code"] == "ESCAPE", command
+    assert (ws / "other.txt").exists()
+
+    for command in [
+        ("move", "moved", "moved/inner/copy"),
+        ("copy", "moved", "moved/inner/copy"),
+    ]:
+        assert task(ws, *command, code=1)["code"] == "CONFLICT", command
+    assert not (ws / "moved/inner/copy").exists()
+
+    task(ws, "copy", "other.txt", "deep/dir/copied.txt")
+    assert (ws / "deep/dir/copied.txt").read_text() == "other\n"
+    task(ws, "copy", "moved", "moved-copy")
+    assert (ws / "moved-copy/inner/file.txt").read_text() == "data\n"
+    assert (ws / "moved/inner/file.txt").read_text() == "data\n"
+    assert task(ws, "copy", "moved", "moved-copy", code=1)["code"] == "CONFLICT"
+    task(ws, "move", "moved-copy", "renamed-copy")
+    assert not (ws / "moved-copy").exists()
+    assert (ws / "renamed-copy/inner/file.txt").read_text() == "data\n"
+
+    state = task(ws, "ws", "status")
+    assert state["tampered"] is False
+    paths = [entry["path"] for entry in state["files"]]
+    for expected in ["other.txt", "deep/dir/copied.txt", "renamed-copy/inner/file.txt"]:
+        assert expected in paths, (expected, paths)
+    task(ws, "ws", "close", "--discard")
+
+
 def acceptance(root):
     repo = root / "repo"
     repo.mkdir()
@@ -497,6 +626,8 @@ def acceptance(root):
     conflict_test(root)
     tamper_test(root)
     edit_test(root)
+    commit_gate_test(root)
+    file_ops_test(root)
 
 
 with tempfile.TemporaryDirectory(prefix="loom-acceptance-") as directory:

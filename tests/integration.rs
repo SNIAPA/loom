@@ -465,6 +465,11 @@ fn history_operations_are_removed() {
         ("ws_list", "ws list"),
         ("ws_gc", "ws gc"),
         ("tamper", "tamper"),
+        ("mkdir", "mkdir"),
+        ("move", "move"),
+        ("copy", "copy"),
+        ("begin", "begin"),
+        ("close", "close"),
     ] {
         assert!(
             help.lines().any(|line| line.trim_start().starts_with(&format!("{cli} "))),
@@ -486,6 +491,7 @@ fn clean_operations_stay_untampered_with_plain_jj() {
     let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
     assert_eq!(status["tampered"], false);
     assert!(status["paths"].as_array().unwrap().is_empty());
+    ok(run(BIN, &ws, &["begin", "Follow up"]));
     ok(run(BIN, &ws, &["write", "c.txt", "y\n"]));
 }
 
@@ -565,4 +571,225 @@ fn grep_supports_regex_flags_limit_and_errors() {
         &["-C", &path, "grep", "hit", "many.txt", "--limit", "2"],
     ));
     assert_eq!(out, "many.txt:1|hit\nmany.txt:2|hit\n");
+}
+
+fn description(ws: &Path, rev: &str) -> String {
+    jj(ws, &["log", "--no-graph", "-r", rev, "-T", "description"])
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn commit_gate_begin_close_and_refusals() {
+    let f = Fixture::new();
+    let (ws, _path) = open(&f, "Gate task");
+    ok(run(BIN, &ws, &["write", "seed.txt", "seed\n"]));
+
+    // A described @ is open, so begin refuses and names the open message.
+    let out = run(BIN, &ws, &["begin", "Another task"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "CONFLICT");
+    assert_eq!(err["details"]["message"], "Gate task");
+    assert_eq!(description(&ws, "@"), "Gate task");
+
+    // close amends the description, then makes @ a fresh undescribed commit.
+    accepted(ok(run(BIN, &ws, &["close", "Closed message"])));
+    assert_eq!(description(&ws, "@"), "");
+    assert_eq!(description(&ws, "@-"), "Closed message");
+    assert_eq!(
+        fs::read_to_string(ws.join("seed.txt")).unwrap(),
+        "seed\n"
+    );
+
+    // close refuses when nothing is open.
+    let out = run(BIN, &ws, &["close"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "NO_COMMIT");
+    assert_eq!(err["recovery"], "call begin <message> first");
+    let out = run(BIN, &ws, &["close", "Late message"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parsed(out)["code"], "NO_COMMIT");
+
+    // Every mutating operation refuses while @ has no description.
+    let cases: &[&[&str]] = &[
+        &["write", "blocked.txt", "x"],
+        &["edit", "seed.txt", r#"[{"old":"seed","new":"SEED"}]"#],
+        &["remove", "seed.txt"],
+        &["mkdir", "blocked-dir"],
+        &["move", "seed.txt", "moved.txt"],
+        &["copy", "seed.txt", "copied.txt"],
+    ];
+    for args in cases {
+        let out = run(BIN, &ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = parsed(out);
+        assert_eq!(err["code"], "NO_COMMIT", "{args:?}");
+        assert_eq!(err["recovery"], "call begin <message> first", "{args:?}");
+    }
+    assert!(!ws.join("blocked.txt").exists());
+    assert!(!ws.join("blocked-dir").exists());
+    assert_eq!(fs::read_to_string(ws.join("seed.txt")).unwrap(), "seed\n");
+
+    // Read-only operations still work without an open commit.
+    assert_eq!(ok(run(BIN, &ws, &["read", "seed.txt"])), "1|seed\n");
+    ok(run(BIN, &ws, &["list", "."]));
+    assert_eq!(ok(run(BIN, &ws, &["grep", "seed"])), "seed.txt:1|seed\n");
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+    let shown = accepted(ok(run(BIN, &ws, &["tamper"])));
+    assert_eq!(shown["tampered"], false);
+
+    // begin names @; a second begin refuses with the open message.
+    let started = accepted(ok(run(BIN, &ws, &["begin", "First task"])));
+    assert!(started["commit_id"].is_string());
+    assert_eq!(description(&ws, "@"), "First task");
+    let out = run(BIN, &ws, &["begin", "Second task"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "CONFLICT");
+    assert_eq!(err["details"]["message"], "First task");
+    assert_eq!(description(&ws, "@"), "First task");
+
+    // An empty close (described commit with no file changes) is allowed.
+    accepted(ok(run(BIN, &ws, &["close"])));
+    assert_eq!(description(&ws, "@"), "");
+    assert_eq!(description(&ws, "@-"), "First task");
+    let out = run(BIN, &ws, &["begin", "   "]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(parsed(out)["code"], "USAGE");
+}
+
+#[test]
+fn mkdir_move_copy_behaviors() {
+    let f = Fixture::new();
+    let (ws, _path) = open(&f, "File ops task");
+    ok(run(BIN, &ws, &["write", "seed.txt", "seed\n"]));
+
+    // mkdir creates parents and tolerates an existing directory.
+    ok(run(BIN, &ws, &["mkdir", "dir/sub"]));
+    assert!(ws.join("dir/sub").is_dir());
+    ok(run(BIN, &ws, &["mkdir", "dir/sub"]));
+    assert!(ws.join("dir/sub").is_dir());
+    let out = run(BIN, &ws, &["mkdir", "seed.txt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parsed(out)["code"], "IO_FAILURE");
+    for bad in ["../outside", "/tmp/outside", "dir/../../outside"] {
+        let out = run(BIN, &ws, &["mkdir", bad]);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        assert_eq!(parsed(out)["code"], "ESCAPE", "{bad}");
+    }
+
+    // move creates destination parents and removes the source.
+    ok(run(BIN, &ws, &["write", "dir/sub/file.txt", "data\n"]));
+    ok(run(BIN, &ws, &["move", "dir/sub/file.txt", "moved/inner/file.txt"]));
+    assert!(!ws.join("dir/sub/file.txt").exists());
+    assert_eq!(
+        fs::read_to_string(ws.join("moved/inner/file.txt")).unwrap(),
+        "data\n"
+    );
+
+    // Existing destination is refused and nothing is destroyed.
+    ok(run(BIN, &ws, &["write", "other.txt", "other\n"]));
+    for args in [
+        &["move", "moved/inner/file.txt", "other.txt"][..],
+        &["copy", "moved/inner/file.txt", "other.txt"][..],
+        &["move", "moved", "other.txt"][..],
+        &["copy", "moved", "other.txt"][..],
+    ] {
+        let out = run(BIN, &ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = parsed(out);
+        assert_eq!(err["code"], "CONFLICT", "{args:?}");
+        assert_eq!(err["details"]["path"], "other.txt", "{args:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(ws.join("moved/inner/file.txt")).unwrap(),
+        "data\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("other.txt")).unwrap(),
+        "other\n"
+    );
+
+    // Missing sources and escaping paths are refused.
+    for args in [
+        &["move", "absent.txt", "x.txt"][..],
+        &["copy", "absent.txt", "x.txt"][..],
+    ] {
+        let out = run(BIN, &ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(parsed(out)["code"], "IO_FAILURE", "{args:?}");
+    }
+    for args in [
+        &["move", "other.txt", "../escaped.txt"][..],
+        &["copy", "other.txt", "../escaped.txt"][..],
+        &["move", "other.txt", "/tmp/escaped.txt"][..],
+        &["copy", "other.txt", "/tmp/escaped.txt"][..],
+    ] {
+        let out = run(BIN, &ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(parsed(out)["code"], "ESCAPE", "{args:?}");
+    }
+    assert!(ws.join("other.txt").exists());
+    assert!(!f.dir.join("escaped.txt").exists());
+
+    // Destination inside the source is refused.
+    for args in [
+        &["move", "moved", "moved/inner/copy"][..],
+        &["copy", "moved", "moved/inner/copy"][..],
+    ] {
+        let out = run(BIN, &ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(parsed(out)["code"], "CONFLICT", "{args:?}");
+    }
+    assert!(!ws.join("moved/inner/copy").exists());
+
+    // copy copies a file into new parents and copies directories recursively.
+    ok(run(BIN, &ws, &["copy", "other.txt", "deep/dir/copied.txt"]));
+    assert_eq!(
+        fs::read_to_string(ws.join("deep/dir/copied.txt")).unwrap(),
+        "other\n"
+    );
+    ok(run(BIN, &ws, &["copy", "moved", "moved-copy"]));
+    assert_eq!(
+        fs::read_to_string(ws.join("moved-copy/inner/file.txt")).unwrap(),
+        "data\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("moved/inner/file.txt")).unwrap(),
+        "data\n"
+    );
+    let out = run(BIN, &ws, &["copy", "moved", "moved-copy"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parsed(out)["code"], "CONFLICT");
+
+    // move renames a directory.
+    ok(run(BIN, &ws, &["move", "moved-copy", "renamed-copy"]));
+    assert!(!ws.join("moved-copy").exists());
+    assert_eq!(
+        fs::read_to_string(ws.join("renamed-copy/inner/file.txt")).unwrap(),
+        "data\n"
+    );
+
+    // Every operation snapshots into the open commit.
+    let state = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(state["tampered"], false);
+    let paths: Vec<String> = state["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_owned())
+        .collect();
+    for expected in [
+        "seed.txt",
+        "deep/dir/copied.txt",
+        "renamed-copy/inner/file.txt",
+    ] {
+        assert!(
+            paths.iter().any(|path| path == expected),
+            "missing {expected} in {paths:?}"
+        );
+    }
 }

@@ -215,6 +215,109 @@ pub fn remove(session: &mut Session, path: &str) -> Result {
     apply(session, None, || Ok(fs::remove_file(&file.disk)?))
 }
 
+fn present(file: &WorkspaceFile) -> Result<bool> {
+    match fs::symlink_metadata(&file.disk) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn require_source(file: &WorkspaceFile) -> Result<()> {
+    if !present(file)? {
+        return Err(
+            Error::new("IO_FAILURE", "Source does not exist").details(json!({"path": file.relative}))
+        );
+    }
+    Ok(())
+}
+
+fn require_free(file: &WorkspaceFile) -> Result<()> {
+    if present(file)? {
+        return Err(Error::new("CONFLICT", "Destination already exists")
+            .details(json!({"path": file.relative})));
+    }
+    Ok(())
+}
+
+fn nesting(from: &WorkspaceFile, to: &WorkspaceFile) -> Result<()> {
+    if to.disk.starts_with(&from.disk) {
+        return Err(Error::new("CONFLICT", "Destination is inside the source")
+            .details(json!({"src": from.relative, "dst": to.relative})));
+    }
+    Ok(())
+}
+
+pub fn mkdir(session: &mut Session, path: &str) -> Result {
+    let dir = resolve(&session.path, path)?;
+    prepare(session)?;
+    let kind = fs::symlink_metadata(&dir.disk);
+    match kind {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(Error::new("IO_FAILURE", "Path exists and is not a directory")
+                .details(json!({"path": dir.relative})));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    apply(session, None, || Ok(fs::create_dir_all(&dir.disk)?))
+}
+
+pub fn move_path(session: &mut Session, src: &str, dst: &str) -> Result {
+    let from = resolve(&session.path, src)?;
+    let to = resolve(&session.path, dst)?;
+    prepare(session)?;
+    require_source(&from)?;
+    require_free(&to)?;
+    nesting(&from, &to)?;
+    apply(session, None, || {
+        fs::create_dir_all(to.disk.parent().unwrap())?;
+        Ok(fs::rename(&from.disk, &to.disk)?)
+    })
+}
+
+fn copy_entry(src: &Path, dst: &Path, meta: &Metadata) -> Result<()> {
+    if meta.is_dir() {
+        fs::create_dir(dst)?;
+        let mut children = fs::read_dir(src)?.collect::<io::Result<Vec<_>>>()?;
+        children.sort_unstable_by_key(|entry| entry.file_name());
+        for child in children {
+            if administrative(&child.file_name()) {
+                continue;
+            }
+            let child_meta = fs::symlink_metadata(child.path())?;
+            copy_entry(&child.path(), &dst.join(child.file_name()), &child_meta)?;
+        }
+        Ok(())
+    } else if meta.is_symlink() {
+        let target = fs::read_link(src)?;
+        Ok(std::os::unix::fs::symlink(target, dst)?)
+    } else if meta.is_file() {
+        fs::copy(src, dst)?;
+        Ok(())
+    } else {
+        Err(
+            Error::new("IO_FAILURE", "Unsupported source file type")
+                .details(json!({"path": src.to_string_lossy()})),
+        )
+    }
+}
+
+pub fn copy(session: &mut Session, src: &str, dst: &str) -> Result {
+    let from = resolve(&session.path, src)?;
+    let to = resolve(&session.path, dst)?;
+    prepare(session)?;
+    require_source(&from)?;
+    require_free(&to)?;
+    nesting(&from, &to)?;
+    let meta = fs::symlink_metadata(&from.disk)?;
+    apply(session, None, || {
+        fs::create_dir_all(to.disk.parent().unwrap())?;
+        copy_entry(&from.disk, &to.disk, &meta)
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHunk {
