@@ -30,6 +30,22 @@ def task(cwd, *args, code=0, env=None):
     return json.loads(run(cwd, BIN, *args, code=code, env=env))
 
 
+def read_lines(cwd, *args):
+    out = run(cwd, BIN, "read", *args)
+    try:
+        json.loads(out)
+    except json.JSONDecodeError:
+        pass
+    else:
+        raise AssertionError(f"read must not return JSON: {out!r}")
+    lines = []
+    for raw in out.splitlines():
+        number, sep, text = raw.partition("|")
+        assert sep == "|" and number.isdigit(), raw
+        lines.append({"number": int(number), "text": text})
+    return lines
+
+
 def jj(cwd, *args):
     return run(cwd, "jj", *args)
 
@@ -91,7 +107,9 @@ def mcp_test(repo):
         request(4, "tools/call", name="ws_open", arguments={"text": "MCP task"}),
         request(5, "tools/call", name="write", arguments={"path": "mcp.txt", "content": "via MCP\n"}),
         request(6, "tools/call", name="read", arguments={"path": "mcp.txt"}),
-        request(7, "tools/call", name="ws_close", arguments={"discard": True}),
+        request(7, "tools/call", name="edit", arguments={"path": "mcp.txt", "hunks": [{"old": "via MCP", "new": "via MCP edited"}]}),
+        request(8, "tools/call", name="read", arguments={"path": "mcp.txt"}),
+        request(9, "tools/call", name="ws_close", arguments={"discard": True}),
     ]
     wire = "".join(json.dumps(r) + "\n" for r in requests)
     cmd = [BIN, "mcp", "--repo", str(repo)]
@@ -100,14 +118,17 @@ def mcp_test(repo):
     print(p.stdout, end="")
     assert p.returncode == 0 and not p.stderr, p
     replies = [json.loads(line) for line in p.stdout.splitlines()]
-    assert [r["id"] for r in replies] == list(range(1, 8))
+    assert [r["id"] for r in replies] == list(range(1, 10))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
     assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep log diff new describe squash split rebase abandon restore tamper".split()
     assert replies[2]["result"]["structuredContent"]["code"] == "OUT_OF_SCOPE"
     assert replies[4]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
-    assert replies[5]["result"]["structuredContent"]["lines"][0]["text"] == "via MCP"
-    assert replies[6]["result"]["structuredContent"]["closed"]
+    assert replies[5]["result"]["structuredContent"] == "1|via MCP\n"
+    assert replies[5]["result"]["content"][0]["text"] == "1|via MCP\n"
+    assert replies[6]["result"]["isError"] is False
+    assert replies[7]["result"]["content"][0]["text"] == "1|via MCP edited\n"
+    assert replies[8]["result"]["structuredContent"]["closed"]
     assert not Path(replies[3]["result"]["structuredContent"]["path"]).exists()
     print(f"$ {shlex.join(cmd)} # interactive MCP lock check", flush=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
@@ -187,7 +208,7 @@ def tamper_test(root):
     assert "loom tamper --restore" in err["recovery"]
     for args, kwargs in [
         (("write", "blocked.txt", "x"), {}),
-        (("edit", "notes.txt", json.dumps([{"line": 1, "hashes": ["x"], "content": "y\n"}])), {}),
+        (("edit", "notes.txt", json.dumps([{"old": "tampered", "new": "y"}])), {}),
         (("grep", "tampered"), {}),
         (("log",), {}),
         (("diff",), {}),
@@ -211,7 +232,7 @@ def tamper_test(root):
     assert meta_head(ws) == revision(ws, "@")
     status = task(ws, "ws", "status")
     assert status["tampered"] is False and status["paths"] == []
-    assert task(ws, "read", "notes.txt")["lines"][0]["text"] == "one"
+    assert read_lines(ws, "notes.txt") == [{"number": 1, "text": "one"}]
     task(ws, "write", "after.txt", "normal\n")
 
     # External add and delete.
@@ -227,6 +248,22 @@ def tamper_test(root):
     assert (ws / "notes.txt").read_text() == "one\n"
     assert task(ws, "ws", "status")["tampered"] is False
     task(ws, "write", "final.txt", "done\n")
+
+    task(ws, "edit", "notes.txt", json.dumps([{"old": "one", "new": "edited"}]))
+    assert (ws / "notes.txt").read_text() == "edited\n"
+    assert meta_head(ws) == revision(ws, "@")
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is False and status["paths"] == []
+    (ws / "notes.txt").write_text("external after edit\n")
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is True and status["paths"] == ["notes.txt"]
+    assert task(ws, "tamper", "--restore")["restored"] == ["notes.txt"]
+    assert (ws / "notes.txt").read_text() == "edited\n"
+    status = task(ws, "ws", "status")
+    assert status["tampered"] is False and status["paths"] == []
+    task(ws, "edit", "notes.txt", json.dumps([{"old": "edited", "new": "final edit"}]))
+    assert (ws / "notes.txt").read_text() == "final edit\n"
+    assert meta_head(ws) == revision(ws, "@")
     task(ws, "ws", "close", "--discard")
     assert not ws.exists()
 
@@ -238,8 +275,7 @@ def conflict_test(root):
     (repo / "conflict.txt").write_text("original\n")
     jj(repo, "bookmark", "create", "main", "-r", "@")
     ws = Path(task(repo, "ws", "open", "Conflict task")["path"])
-    digest = task(ws, "read", "conflict.txt")["hash"]
-    task(ws, "write", "conflict.txt", "task version\n", "--expected-hash", digest)
+    task(ws, "write", "conflict.txt", "task version\n")
     jj(repo, "new", "-m", "Advance main with same file", "main")
     (repo / "conflict.txt").write_text("upstream version\n")
     jj(repo, "bookmark", "move", "main", "--to", "@")
@@ -247,8 +283,105 @@ def conflict_test(root):
     assert result["code"] == "CONFLICT" and result["applied"] is True
     assert result["state"]["conflicts"][0]["paths"] == ["conflict.txt"]
     assert task(ws, "ws", "status")["conflicts"] == result["state"]["conflicts"]
-    digest = task(ws, "read", "conflict.txt")["hash"]
-    assert not task(ws, "write", "conflict.txt", "resolved version\n", "--expected-hash", digest)["conflicts"]
+    assert not task(ws, "write", "conflict.txt", "resolved version\n")["conflicts"]
+    task(ws, "ws", "close", "--discard")
+
+
+def edit_test(root):
+    repo = root / "edit-repo"
+    repo.mkdir()
+    jj(repo, "git", "init", "--colocate")
+    jj(repo, "util", "snapshot")
+    jj(repo, "bookmark", "create", "main", "-r", "@")
+    ws = Path(task(repo, "ws", "open", "Edit task")["path"])
+    task(ws, "write", "file.txt", "alpha\nbeta\nalpha\nbeta\n")
+    assert read_lines(ws, "file.txt") == [
+        {"number": 1, "text": "alpha"},
+        {"number": 2, "text": "beta"},
+        {"number": 3, "text": "alpha"},
+        {"number": 4, "text": "beta"},
+    ]
+    assert read_lines(ws, "file.txt", "--offset", "2", "--limit", "2") == [
+        {"number": 2, "text": "beta"},
+        {"number": 3, "text": "alpha"},
+    ]
+
+    hunks = json.dumps([{"old": "beta\nalpha", "new": "beta\nALPHA"}])
+    print(f"$ {BIN} edit file.txt <<'JSON'\n{hunks}\nJSON", flush=True)
+    p = subprocess.run([BIN, "edit", "file.txt"], cwd=ws, input=hunks, capture_output=True, text=True, timeout=15)
+    print(p.stdout, end="")
+    assert p.returncode == 0, p
+    json.loads(p.stdout)
+    assert (ws / "file.txt").read_text() == "alpha\nbeta\nALPHA\nbeta\n"
+
+    err = task(ws, "edit", "file.txt", json.dumps([{"old": "beta", "new": "B"}]), code=1)
+    assert err["code"] == "DRIFT" and err["details"]["failed_hunk"] == 0
+    assert err["details"]["kind"] == "ambiguous" and err["details"]["match_count"] == 2
+    assert err["details"]["match_lines"] == [2, 4]
+    assert (ws / "file.txt").read_text() == "alpha\nbeta\nALPHA\nbeta\n"
+
+    err = task(ws, "edit", "file.txt", json.dumps([{"old": "betaX\nnext", "new": "x"}]), code=1)
+    assert err["code"] == "DRIFT" and err["details"]["failed_hunk"] == 0
+    assert err["details"]["kind"] == "no_match" and err["details"]["hint_lines"] == [2, 4]
+    assert (ws / "file.txt").read_text() == "alpha\nbeta\nALPHA\nbeta\n"
+
+    task(ws, "edit", "file.txt", json.dumps([{"old": "beta", "new": "BETA", "replace_all": True}]))
+    assert (ws / "file.txt").read_text() == "alpha\nBETA\nALPHA\nBETA\n"
+
+    task(ws, "write", "file.txt", "same\nA\nsame\nB\n")
+    task(ws, "edit", "file.txt", json.dumps([
+        {"old": "same\nA", "new": "one\nA"},
+        {"old": "same\nB", "new": "two\nB"},
+    ]))
+    assert (ws / "file.txt").read_text() == "one\nA\ntwo\nB\n"
+
+    err = task(ws, "edit", "file.txt", json.dumps([
+        {"old": "one", "new": "ONE"},
+        {"old": "absent", "new": "x"},
+    ]), code=1)
+    assert err["code"] == "DRIFT" and err["details"]["failed_hunk"] == 1
+    assert (ws / "file.txt").read_text() == "one\nA\ntwo\nB\n"
+
+    task(ws, "write", "lines.txt", "b\nc\n")
+    task(ws, "edit", "lines.txt", json.dumps([{"line": 0, "new": "a\n"}]))
+    assert (ws / "lines.txt").read_text() == "a\nb\nc\n"
+    task(ws, "edit", "lines.txt", json.dumps([{"line": 1, "new": "x\n"}]))
+    assert (ws / "lines.txt").read_text() == "a\nx\nb\nc\n"
+    task(ws, "edit", "lines.txt", json.dumps([{"line": 4, "new": "d\n"}]))
+    assert (ws / "lines.txt").read_text() == "a\nx\nb\nc\nd\n"
+    task(ws, "edit", "lines.txt", json.dumps([{"line": 3, "new": "y"}]))
+    assert (ws / "lines.txt").read_text() == "a\nx\nb\ny\nc\nd\n"
+    err = task(ws, "edit", "lines.txt", json.dumps([{"line": 7, "new": "z\n"}]), code=1)
+    assert err["code"] == "DRIFT" and err["details"]["kind"] == "out_of_range"
+    assert err["details"]["line"] == 7 and err["details"]["line_count"] == 6
+    assert (ws / "lines.txt").read_text() == "a\nx\nb\ny\nc\nd\n"
+
+    task(ws, "write", "tail.txt", "tail")
+    task(ws, "edit", "tail.txt", json.dumps([{"line": 1, "new": "more\n"}]))
+    assert (ws / "tail.txt").read_text() == "tail\nmore\n"
+    task(ws, "write", "empty.txt", "")
+    task(ws, "edit", "empty.txt", json.dumps([{"line": 0, "new": "first"}]))
+    assert (ws / "empty.txt").read_text() == "first"
+
+    for bad in [
+        [{"old": "", "new": "y"}],
+        [{"old": "x"}],
+        [{"old": "x", "line": 1, "new": "y"}],
+        [{"old": "x", "new": "y", "extra": 1}],
+        [{"old": "x", "new": "y", "replace_all": "yes"}],
+        [{"line": "1", "new": "y"}],
+        [{"line": 0, "new": ""}],
+        [{"line": 0, "new": "y", "replace_all": True}],
+        [],
+    ]:
+        assert task(ws, "edit", "file.txt", json.dumps(bad), code=2)["code"] == "USAGE", bad
+
+    task(ws, "write", "plain.txt", "one\n")
+    task(ws, "write", "plain.txt", "two\n")
+    assert (ws / "plain.txt").read_text() == "two\n"
+    task(ws, "remove", "plain.txt")
+    assert not (ws / "plain.txt").exists()
+    assert task(ws, "remove", "plain.txt", code=1)["code"] == "IO_FAILURE"
     task(ws, "ws", "close", "--discard")
 
 
@@ -269,28 +402,27 @@ def acceptance(root):
     assert created["checkpoint"] == revision(ws, "@") != opened["checkpoint"]
     assert meta_head(ws) == created["checkpoint"]
     assert "+second" in jj(ws, "diff", "--git")
-    before = task(ws, "read", "a.txt")
-    assert [l["number"] for l in before["lines"]] == [1, 2]
-    hunks = [{"line": 2, "hashes": [before["lines"][1]["hash"]], "content": "updated\n"}]
-    task(ws, "edit", "a.txt", json.dumps(hunks))
-    after = task(ws, "read", "a.txt", "--offset", "2", "--limit", "1")
-    assert after["lines"][0]["text"] == "updated"
-    hunks[0]["hashes"] = [after["lines"][0]["hash"]]
-    hunks[0]["content"] = "must not apply\n"
-    bad = {"line": 1, "hashes": ["wrong"], "content": "changed\n"}
-    err = task(ws, "edit", "a.txt", json.dumps([hunks[0], bad]), code=1)
-    assert err["code"] == "DRIFT" and err["details"]["failed_hunks"] == [1]
+    before = read_lines(ws, "a.txt")
+    assert [l["number"] for l in before] == [1, 2]
+    task(ws, "edit", "a.txt", json.dumps([{"old": "second", "new": "updated"}]))
+    after = read_lines(ws, "a.txt", "--offset", "2", "--limit", "1")
+    assert after == [{"number": 2, "text": "updated"}]
+    err = task(ws, "edit", "a.txt", json.dumps([
+        {"old": "updated", "new": "must not apply"},
+        {"old": "absent", "new": "x"},
+    ]), code=1)
+    assert err["code"] == "DRIFT" and err["details"]["failed_hunk"] == 1
+    assert err["details"]["kind"] == "no_match"
     assert (ws / "a.txt").read_text() == "first\nupdated\n"
     assert task(ws, "read", "../repo/a.txt", code=1)["code"] == "ESCAPE"
     assert task(ws, "write", "escape/fail", "x", code=1)["code"] == "ESCAPE"
     assert task(ws, "grep", "updated")["matches"][0]["number"] == 2
     assert task(ws, "list", ".", "--depth", "1")["entries"][0]["path"] == "a.txt"
-    assert task(ws, "write", "a.txt", "wrong", code=1)["code"] == "DRIFT"
-    task(ws, "write", "a.txt", "first\nupdated\n", "--expected-hash", after["hash"])
+    task(ws, "write", "a.txt", "first\nupdated\n")
     task(ws, "write", "delete.txt", "remove me")
-    digest = task(ws, "read", "delete.txt")["hash"]
-    task(ws, "remove", "delete.txt", "--expected-hash", digest)
+    task(ws, "remove", "delete.txt")
     assert not (ws / "delete.txt").exists()
+    assert task(ws, "remove", "delete.txt", code=1)["code"] == "IO_FAILURE"
 
     assert task(ws, "log")["revisions"][0]["description"] == "Acceptance task\n"
     assert task(ws, "log", "all()", code=1)["code"] == "OUT_OF_SCOPE"
@@ -339,6 +471,7 @@ def acceptance(root):
     snapshot_recovery_test(repo, root)
     conflict_test(root)
     tamper_test(root)
+    edit_test(root)
 
 
 with tempfile.TemporaryDirectory(prefix="loom-acceptance-") as directory:

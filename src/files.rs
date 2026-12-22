@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::jj::fileset;
@@ -61,18 +61,6 @@ pub fn resolve(root: &Path, input: &str) -> Result<WorkspaceFile> {
     Ok(WorkspaceFile { disk, relative })
 }
 
-pub fn hash(bytes: &[u8]) -> String {
-    let mut value = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in bytes {
-        value = (value ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-    }
-    format!("{value:016x}")
-}
-
-fn anchor(file_hash: &str, index: usize, line: &str) -> String {
-    hash(format!("{file_hash}:{index}:{line}").as_bytes())
-}
-
 fn ordinary(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => Ok(Some(meta)),
@@ -98,29 +86,28 @@ fn line_text(line: &str) -> &str {
 pub fn read(session: &Session, path: &str, offset: usize, limit: usize) -> Result {
     let file = resolve(&session.path, path)?;
     let content = text(&file)?;
-    let digest = hash(content.as_bytes());
-    let lines: Vec<_> = content.split_inclusive('\n').enumerate().skip(offset - 1).take(limit)
-        .map(|(i, line)| json!({"number": i + 1, "text": line_text(line), "hash": anchor(&digest, i + 1, line)})).collect();
-    Ok(json!({"path": file.relative, "hash": digest, "lines": lines}))
+    let mut out = String::new();
+    for (i, line) in content
+        .split_inclusive('\n')
+        .enumerate()
+        .skip(offset - 1)
+        .take(limit)
+    {
+        out.push_str(&format!("{}|{}\n", i + 1, line_text(line)));
+    }
+    Ok(json!(out))
 }
 
-fn drift(path: &str, failed_hunks: Vec<usize>, hash: Option<&str>) -> Box<Error> {
-    Error::new(
-        "DRIFT",
-        "File or edit anchors no longer match the expected version",
-    )
-    .details(json!({"path": path, "failed_hunks": failed_hunks, "actual_hash": hash}))
-    .recovery("read the current file and retry with fresh hashes")
-}
-
-fn current(file: &WorkspaceFile) -> Result<Option<String>> {
-    ordinary(&file.disk)?
-        .map(|_| {
-            fs::read(&file.disk)
-                .map(|bytes| hash(&bytes))
-                .map_err(Into::into)
-        })
-        .transpose()
+fn edit_drift(path: &str, hunk: usize, message: String, extra: Value) -> Box<Error> {
+    let mut details = json!({"path": path, "failed_hunk": hunk});
+    if let (Some(details), Some(extra)) = (details.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            details.insert(key.clone(), value.clone());
+        }
+    }
+    Error::new("DRIFT", message)
+        .details(details)
+        .recovery("read the current file and retry with matching context")
 }
 
 static TEMP: AtomicU64 = AtomicU64::new(0);
@@ -205,14 +192,10 @@ fn prepare(session: &Session) -> Result<()> {
     session.guard_rewrite(&view, head)
 }
 
-pub fn write(session: &mut Session, path: &str, content: &str, expected: Option<&str>) -> Result {
+pub fn write(session: &mut Session, path: &str, content: &str) -> Result {
     let file = resolve(&session.path, path)?;
     prepare(session)?;
-    let actual = current(&file)?;
-    if actual.as_deref() != expected {
-        return Err(drift(path, vec![], actual.as_deref()));
-    }
-    let create = expected.is_none();
+    let create = ordinary(&file.disk)?.is_none();
     if create {
         fs::create_dir_all(file.disk.parent().unwrap())?;
     }
@@ -221,81 +204,234 @@ pub fn write(session: &mut Session, path: &str, content: &str, expected: Option<
     })
 }
 
-pub fn remove(session: &mut Session, path: &str, expected: &str) -> Result {
+pub fn remove(session: &mut Session, path: &str) -> Result {
     let file = resolve(&session.path, path)?;
     prepare(session)?;
-    let actual = current(&file)?;
-    if actual.as_deref() != Some(expected) {
-        return Err(drift(path, vec![], actual.as_deref()));
-    }
     apply(session, None, || Ok(fs::remove_file(&file.disk)?))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Hunk {
-    pub line: usize,
-    pub hashes: Vec<String>,
-    pub content: String,
+struct RawHunk {
+    #[serde(default)]
+    line: Option<usize>,
+    #[serde(default)]
+    old: Option<String>,
+    new: String,
+    #[serde(default)]
+    replace_all: Option<bool>,
+}
+
+pub enum Hunk {
+    Replace {
+        old: String,
+        new: String,
+        replace_all: bool,
+    },
+    Insert {
+        line: usize,
+        new: String,
+    },
+}
+
+fn usage(message: impl Into<String>) -> Box<Error> {
+    Error::new("USAGE", message)
+}
+
+fn hunk_error(index: usize, message: &str) -> Box<Error> {
+    usage(format!("Invalid argument hunks[{index}]: {message}"))
+}
+
+pub fn parse_hunks(value: &Value) -> Result<Vec<Hunk>> {
+    let items = value
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| usage("Invalid argument hunks: expected a nonempty JSON array"))?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let raw: RawHunk = serde_json::from_value(item.clone())
+                .map_err(|err| hunk_error(index, &err.to_string()))?;
+            match (raw.old, raw.line) {
+                (Some(_), Some(_)) => Err(hunk_error(index, "hunk cannot have both old and line")),
+                (None, None) => Err(hunk_error(index, "hunk needs old or line")),
+                (Some(old), None) => {
+                    if old.is_empty() {
+                        return Err(hunk_error(index, "old must not be empty"));
+                    }
+                    Ok(Hunk::Replace {
+                        old,
+                        new: raw.new,
+                        replace_all: raw.replace_all.unwrap_or(false),
+                    })
+                }
+                (None, Some(line)) => {
+                    if raw.replace_all.is_some() {
+                        return Err(hunk_error(index, "replace_all requires old"));
+                    }
+                    if raw.new.is_empty() {
+                        return Err(hunk_error(index, "insert new must not be empty"));
+                    }
+                    Ok(Hunk::Insert {
+                        line,
+                        new: raw.new,
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+fn find_all(text: &str, old: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(old) {
+        let index = start + pos;
+        found.push(index);
+        start = index + old.len();
+    }
+    found
+}
+
+fn line_at(text: &str, pos: usize) -> usize {
+    1 + text[..pos].bytes().filter(|&b| b == b'\n').count()
+}
+
+fn hint_lines(text: &str, old: &str) -> Vec<usize> {
+    let first = old.split('\n').next().unwrap_or("");
+    if first.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text
+        .split_inclusive('\n')
+        .map(|line| line_text(line))
+        .collect();
+    let containing: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains(first))
+        .map(|(i, _)| i + 1)
+        .collect();
+    if !containing.is_empty() {
+        return containing;
+    }
+    let mut best = 0;
+    let mut result = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let common = line
+            .chars()
+            .zip(first.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common > best {
+            best = common;
+            result = vec![i + 1];
+        } else if common == best && best > 0 {
+            result.push(i + 1);
+        }
+    }
+    result
+}
+
+fn line_count(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.bytes().filter(|&b| b == b'\n').count() + usize::from(!text.ends_with('\n'))
+    }
+}
+
+fn insert_at(text: &mut String, line: usize, new: &str) {
+    let lengths: Vec<usize> = text.split_inclusive('\n').map(str::len).collect();
+    let mut dest = 0;
+    for &length in lengths.iter().take(line) {
+        dest += length;
+    }
+    let at_eof = line >= lengths.len();
+    let mut chunk = String::new();
+    if line > 0 && !text[..dest].ends_with('\n') {
+        chunk.push('\n');
+    }
+    chunk.push_str(new);
+    if !at_eof && !new.ends_with('\n') {
+        chunk.push('\n');
+    }
+    text.insert_str(dest, &chunk);
 }
 
 pub fn edit(session: &mut Session, path: &str, hunks: Vec<Hunk>) -> Result {
     let file = resolve(&session.path, path)?;
     prepare(session)?;
     if ordinary(&file.disk)?.is_none() {
-        return Err(drift(path, (0..hunks.len()).collect(), None));
+        return Err(edit_drift(
+            path,
+            0,
+            "File does not exist".to_owned(),
+            json!({"kind": "missing_file"}),
+        ));
     }
-    let content = text(&file)?;
-    let digest = hash(content.as_bytes());
-    let lines: Vec<_> = content.split_inclusive('\n').collect();
-    let mut ranges = Vec::new();
-    let mut failed = Vec::new();
+    let mut content = text(&file)?;
     for (index, hunk) in hunks.iter().enumerate() {
-        let range = hunk
-            .line
-            .checked_sub(1)
-            .and_then(|start| start.checked_add(hunk.hashes.len()).map(|end| start..end));
-        let Some(range) = range.filter(|r| !r.is_empty() && r.end <= lines.len()) else {
-            failed.push(index);
-            continue;
-        };
-        if !hunk
-            .hashes
-            .iter()
-            .zip(range.clone())
-            .all(|(expected, i)| *expected == anchor(&digest, i + 1, lines[i]))
-        {
-            failed.push(index);
+        match hunk {
+            Hunk::Replace {
+                old,
+                new,
+                replace_all,
+            } => {
+                let found = find_all(&content, old);
+                if found.is_empty() {
+                    let hints = hint_lines(&content, old);
+                    return Err(edit_drift(
+                        path,
+                        index,
+                        format!("Edit hunk {index} has no exact match in the file"),
+                        json!({"kind": "no_match", "hint_lines": hints}),
+                    ));
+                }
+                if *replace_all {
+                    content = content.replace(old, new);
+                } else if found.len() > 1 {
+                    let lines: Vec<usize> =
+                        found.iter().map(|&pos| line_at(&content, pos)).collect();
+                    return Err(edit_drift(
+                        path,
+                        index,
+                        format!(
+                            "Edit hunk {index} matches {} locations; add context or set replace_all",
+                            found.len()
+                        ),
+                        json!({
+                            "kind": "ambiguous",
+                            "match_count": found.len(),
+                            "match_lines": lines
+                        }),
+                    ));
+                } else {
+                    let pos = found[0];
+                    content.replace_range(pos..pos + old.len(), new);
+                }
+            }
+            Hunk::Insert { line, new } => {
+                let count = line_count(&content);
+                if *line > count {
+                    return Err(edit_drift(
+                        path,
+                        index,
+                        format!("Insert line {line} is out of range 0..={count}"),
+                        json!({
+                            "kind": "out_of_range",
+                            "line": line,
+                            "line_count": count
+                        }),
+                    ));
+                }
+                insert_at(&mut content, *line, new);
+            }
         }
-        ranges.push((range, index));
     }
-    ranges.sort_unstable_by_key(|(range, _)| range.start);
-    let mut widest: Option<(usize, usize)> = None;
-    for (range, index) in &ranges {
-        if let Some((end, other)) = widest
-            && range.start < end
-        {
-            failed.extend([other, *index]);
-        }
-        if widest.is_none_or(|(end, _)| range.end > end) {
-            widest = Some((range.end, *index));
-        }
-    }
-    if !failed.is_empty() {
-        failed.sort_unstable();
-        failed.dedup();
-        return Err(drift(path, failed, Some(&digest)));
-    }
-    let mut updated = String::new();
-    let mut cursor = 0;
-    for (range, index) in ranges {
-        updated.extend(lines[cursor..range.start].iter().copied());
-        updated.push_str(&hunks[index].content);
-        cursor = range.end;
-    }
-    updated.extend(lines[cursor..].iter().copied());
     apply(session, None, || {
-        replace(&file.disk, updated.as_bytes(), false)
+        replace(&file.disk, content.as_bytes(), false)
     })
 }
 

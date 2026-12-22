@@ -26,12 +26,23 @@ impl Kind {
             Self::Bool => json!({"type":"boolean"}),
             Self::Paths => json!({"type":"array","minItems":1,"items":{"type":"string"}}),
             Self::Hunks => json!({"type":"array","minItems":1,"items":{
-                "type":"object","additionalProperties":false,"required":["line","hashes","content"],
-                "properties":{
-                    "line":{"type":"integer","minimum":1},
-                    "hashes":{"type":"array","minItems":1,"items":{"type":"string"}},
-                    "content":{"type":"string"}
-                }
+                "oneOf":[
+                    {
+                        "type":"object","additionalProperties":false,"required":["old","new"],
+                        "properties":{
+                            "old":{"type":"string","minLength":1},
+                            "new":{"type":"string"},
+                            "replace_all":{"type":"boolean"}
+                        }
+                    },
+                    {
+                        "type":"object","additionalProperties":false,"required":["line","new"],
+                        "properties":{
+                            "line":{"type":"integer","minimum":0},
+                            "new":{"type":"string","minLength":1}
+                        }
+                    }
+                ]
             }}),
         }
     }
@@ -60,13 +71,7 @@ impl Kind {
             Self::Paths => v
                 .as_array()
                 .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
-            Self::Hunks => v.as_array().is_some_and(|a| {
-                !a.is_empty()
-                    && a.iter().all(|item| {
-                        serde_json::from_value::<files::Hunk>(item.clone())
-                            .is_ok_and(|h| h.line > 0 && !h.hashes.is_empty())
-                    })
-            }),
+            Self::Hunks => files::parse_hunks(v).is_ok(),
         }
     }
 }
@@ -230,7 +235,14 @@ impl Op {
         for arg in self.args {
             match values.get(arg.name) {
                 Some(value) if !arg.kind.valid(value) => {
-                    return Err(usage(format!("Invalid argument {}", arg.name)));
+                    let message = if matches!(arg.kind, Kind::Hunks) {
+                        files::parse_hunks(value)
+                            .err()
+                            .map_or_else(|| format!("Invalid argument {}", arg.name), |err| err.message)
+                    } else {
+                        format!("Invalid argument {}", arg.name)
+                    };
+                    return Err(usage(message));
                 }
                 None if arg.required => {
                     return Err(usage(format!("Missing argument {}", arg.name)));
@@ -322,7 +334,7 @@ pub static OPS: &[Op] = &[
     op!(
         "read",
         "read",
-        "Read numbered UTF-8 lines and version-bound anchors, up to 2000 lines by default",
+        "Read numbered UTF-8 lines as N|TEXT plain text, up to 2000 lines by default",
         [
             pos("path", Text, true),
             flag("offset", Positive, false),
@@ -338,40 +350,30 @@ pub static OPS: &[Op] = &[
     op!(
         "edit",
         "edit",
-        "Atomically replace lines using hashes from read; CLI reads hunks JSON from stdin when omitted",
+        "Atomically replace unique exact substrings or insert lines; CLI reads hunks JSON from stdin when omitted",
         [pos("path", Text, true), pos("hunks", Hunks, true)],
-        |c, a| files::edit(
-            c.session.as_mut().unwrap(),
-            s(a, "path", ""),
-            serde_json::from_value(a["hunks"].clone()).unwrap()
-        )
+        |c, a| {
+            let hunks = files::parse_hunks(&a["hunks"])?;
+            files::edit(c.session.as_mut().unwrap(), s(a, "path", ""), hunks)
+        }
     ),
     op!(
         "write",
         "write",
-        "Create a file, or replace it with its expected hash; CLI reads content from stdin when omitted",
-        [
-            pos("path", Text, true),
-            pos("content", Text, true),
-            flag("expected_hash", Text, false)
-        ],
+        "Create or overwrite a file; CLI reads content from stdin when omitted",
+        [pos("path", Text, true), pos("content", Text, true)],
         |c, a| files::write(
             c.session.as_mut().unwrap(),
             s(a, "path", ""),
-            s(a, "content", ""),
-            a["expected_hash"].as_str()
+            s(a, "content", "")
         )
     ),
     op!(
         "remove",
         "remove",
-        "Remove a file with its expected hash",
-        [pos("path", Text, true), flag("expected_hash", Text, true)],
-        |c, a| files::remove(
-            c.session.as_mut().unwrap(),
-            s(a, "path", ""),
-            s(a, "expected_hash", "")
-        )
+        "Remove a file",
+        [pos("path", Text, true)],
+        |c, a| files::remove(c.session.as_mut().unwrap(), s(a, "path", ""))
     ),
     op!(
         "list",

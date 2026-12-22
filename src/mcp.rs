@@ -58,7 +58,11 @@ fn response(ctx: &mut Context, line: &str) -> Option<Value> {
                 Ok(value) => (value, false),
                 Err(err) => (json!(err), true),
             };
-            json!({"isError":is_error,"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
+            let text = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            json!({"isError":is_error,"structuredContent":value,"content":[{"type":"text","text":text}]})
         }
         _ => return Some(rpc_error(id, -32601, "Method not found")),
     };

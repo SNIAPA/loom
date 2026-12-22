@@ -118,18 +118,17 @@ fn workspace_flag_and_stdin_edits() {
     ));
     assert!(out.contains("notes.txt"), "{out}");
     let read = ok(run(BIN, &f.dir, &["-C", &path, "read", "notes.txt"]));
-    let value: serde_json::Value = serde_json::from_str(&read).unwrap();
-    let hash = value["lines"][1]["hash"].as_str().unwrap().to_owned();
-    assert_eq!(value["lines"][1]["text"], "two");
-    let hunks = format!(r#"[{{"line":2,"hashes":["{hash}"],"content":"TWO\n"}}]"#);
+    assert_eq!(read, "1|one\n2|two\n");
+    assert!(!read.contains("hash"), "{read}");
+    let hunks = r#"[{"old":"two\n","new":"TWO\n"}]"#;
     ok(run_stdin(
         BIN,
         &f.dir,
         &["-C", &path, "edit", "notes.txt"],
-        &hunks,
+        hunks,
     ));
     let read = ok(run(BIN, &f.dir, &["-C", &path, "read", "notes.txt"]));
-    assert!(read.contains("\"text\":\"TWO\""), "{read}");
+    assert_eq!(read, "1|one\n2|TWO\n");
     let out = ok(run(BIN, &f.dir, &["-C", &path, "ws", "status"]));
     assert!(ws.join("notes.txt").is_file());
     assert!(out.contains("\"stale_main\":false"), "{out}");
@@ -139,13 +138,22 @@ fn workspace_flag_and_stdin_edits() {
 fn usage_errors_carry_syntax() {
     let f = Fixture::new();
     let (_ws, path) = open(&f, "Syntax hint");
-    let out = run(BIN, &f.dir, &["-C", &path, "remove", "notes.txt"]);
+    let out = run(BIN, &f.dir, &["-C", &path, "edit", "notes.txt", r#"[{"old":""}]"#]);
     assert_eq!(out.status.code(), Some(2));
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["code"], "USAGE");
     assert_eq!(
         value["recovery"],
-        "Usage: loom remove PATH --expected-hash EXPECTED-HASH"
+        "Usage: loom edit PATH HUNKS"
     );
+    let out = run(
+        BIN,
+        &f.dir,
+        &["-C", &path, "remove", "notes.txt", "--expected-hash", "abc"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["recovery"], "Usage: loom remove PATH");
 }
 
 fn parsed(out: Output) -> serde_json::Value {
@@ -210,12 +218,12 @@ fn tamper_detection_and_restore() {
     assert_eq!(err["details"]["paths"], serde_json::json!(["notes.txt"]));
     assert!(err["recovery"].as_str().unwrap().contains("loom tamper --restore"));
 
-    let hunks = r#"[{"line":1,"hashes":["x"],"content":"y\n"}]"#;
+    let hunks = r#"[{"old":"one\n","new":"y\n"}]"#;
     let attempts: &[&[&str]] = &[
         &["edit", "notes.txt", hunks],
         &["write", "blocked.txt", "x"],
         &["read", "notes.txt"],
-        &["remove", "notes.txt", "--expected-hash", "abc"],
+        &["remove", "notes.txt"],
         &["grep", "tampered"],
         &["list", "."],
         &["log"],
@@ -281,6 +289,140 @@ fn tamper_detection_and_restore() {
     assert!(status["paths"].as_array().unwrap().is_empty());
     ok(run(BIN, &ws, &["write", "final.txt", "done\n"]));
     assert_eq!(meta_head(&ws), head(&ws));
+
+    // Clean edits with the search/replace syntax still track the head and tamper.
+    ok(run(
+        BIN,
+        &ws,
+        &["edit", "notes.txt", r#"[{"old":"one","new":"edited"}]"#],
+    ));
+    assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "edited\n");
+    assert_eq!(meta_head(&ws), head(&ws));
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+    fs::write(ws.join("notes.txt"), "external after edit\n").unwrap();
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], true);
+    assert_eq!(status["paths"], serde_json::json!(["notes.txt"]));
+    ok(run(BIN, &ws, &["tamper", "--restore"]));
+    assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "edited\n");
+    let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(status["tampered"], false);
+    ok(run(
+        BIN,
+        &ws,
+        &["edit", "notes.txt", r#"[{"old":"edited","new":"final edit"}]"#],
+    ));
+    assert_eq!(
+        fs::read_to_string(ws.join("notes.txt")).unwrap(),
+        "final edit\n"
+    );
+    assert_eq!(meta_head(&ws), head(&ws));
+}
+
+#[test]
+fn edit_search_replace_and_insert() {
+    let f = Fixture::new();
+    let (ws, _path) = open(&f, "Edit semantics");
+    let edit = |hunks: &str| run(BIN, &ws, &["edit", "file.txt", hunks]);
+    let content = |path: &str| fs::read_to_string(ws.join(path)).unwrap();
+
+    ok(run(BIN, &ws, &["write", "file.txt", "alpha\nbeta\nalpha\nbeta\n"]));
+
+    let read = ok(run(BIN, &ws, &["read", "file.txt"]));
+    assert_eq!(read, "1|alpha\n2|beta\n3|alpha\n4|beta\n");
+    assert!(!read.contains("hash"), "{read}");
+    assert!(serde_json::from_str::<serde_json::Value>(&read).is_err());
+    let windowed = ok(run(BIN, &ws, &["read", "file.txt", "--offset", "2", "--limit", "2"]));
+    assert_eq!(windowed, "2|beta\n3|alpha\n");
+
+    ok(edit(r#"[{"old":"beta\nalpha","new":"beta\nALPHA"}]"#));
+    assert_eq!(content("file.txt"), "alpha\nbeta\nALPHA\nbeta\n");
+
+    let out = edit(r#"[{"old":"beta","new":"B"}]"#);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "DRIFT");
+    assert_eq!(err["details"]["failed_hunk"], 0);
+    assert_eq!(err["details"]["kind"], "ambiguous");
+    assert_eq!(err["details"]["match_count"], 2);
+    assert_eq!(err["details"]["match_lines"], serde_json::json!([2, 4]));
+    assert_eq!(content("file.txt"), "alpha\nbeta\nALPHA\nbeta\n");
+
+    let out = edit(r#"[{"old":"betaX\nnext","new":"x"}]"#);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "DRIFT");
+    assert_eq!(err["details"]["failed_hunk"], 0);
+    assert_eq!(err["details"]["kind"], "no_match");
+    assert_eq!(err["details"]["hint_lines"], serde_json::json!([2, 4]));
+    assert_eq!(content("file.txt"), "alpha\nbeta\nALPHA\nbeta\n");
+
+    ok(edit(r#"[{"old":"beta","new":"BETA","replace_all":true}]"#));
+    assert_eq!(content("file.txt"), "alpha\nBETA\nALPHA\nBETA\n");
+
+    ok(run(BIN, &ws, &["write", "file.txt", "same\nA\nsame\nB\n"]));
+    ok(edit(r#"[{"old":"same\nA","new":"one\nA"},{"old":"same\nB","new":"two\nB"}]"#));
+    assert_eq!(content("file.txt"), "one\nA\ntwo\nB\n");
+
+    let out = edit(r#"[{"old":"one","new":"ONE"},{"old":"absent","new":"x"}]"#);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "DRIFT");
+    assert_eq!(err["details"]["failed_hunk"], 1);
+    assert_eq!(err["details"]["kind"], "no_match");
+    assert_eq!(content("file.txt"), "one\nA\ntwo\nB\n");
+
+    ok(run(BIN, &ws, &["write", "lines.txt", "b\nc\n"]));
+    let insert = |hunks: &str| run(BIN, &ws, &["edit", "lines.txt", hunks]);
+    ok(insert(r#"[{"line":0,"new":"a\n"}]"#));
+    assert_eq!(content("lines.txt"), "a\nb\nc\n");
+    ok(insert(r#"[{"line":1,"new":"x\n"}]"#));
+    assert_eq!(content("lines.txt"), "a\nx\nb\nc\n");
+    ok(insert(r#"[{"line":4,"new":"d\n"}]"#));
+    assert_eq!(content("lines.txt"), "a\nx\nb\nc\nd\n");
+    ok(insert(r#"[{"line":3,"new":"y"}]"#));
+    assert_eq!(content("lines.txt"), "a\nx\nb\ny\nc\nd\n");
+    let out = insert(r#"[{"line":7,"new":"z\n"}]"#);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "DRIFT");
+    assert_eq!(err["details"]["kind"], "out_of_range");
+    assert_eq!(err["details"]["line"], 7);
+    assert_eq!(err["details"]["line_count"], 6);
+    assert_eq!(content("lines.txt"), "a\nx\nb\ny\nc\nd\n");
+
+    ok(run(BIN, &ws, &["write", "tail.txt", "tail"]));
+    ok(run(BIN, &ws, &["edit", "tail.txt", r#"[{"line":1,"new":"more\n"}]"#]));
+    assert_eq!(content("tail.txt"), "tail\nmore\n");
+    ok(run(BIN, &ws, &["write", "empty.txt", ""]));
+    ok(run(BIN, &ws, &["edit", "empty.txt", r#"[{"line":0,"new":"first"}]"#]));
+    assert_eq!(content("empty.txt"), "first");
+
+    for bad in [
+        r#"[{"old":"","new":"y"}]"#,
+        r#"[{"old":"x"}]"#,
+        r#"[{"old":"x","line":1,"new":"y"}]"#,
+        r#"[{"old":"x","new":"y","extra":1}]"#,
+        r#"[{"old":"x","new":"y","replace_all":"yes"}]"#,
+        r#"[{"line":"1","new":"y"}]"#,
+        r#"[{"line":0,"new":""}]"#,
+        r#"[{"line":0,"new":"y","replace_all":true}]"#,
+        r#"[]"#,
+    ] {
+        let out = edit(bad);
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+        assert_eq!(parsed(out)["code"], "USAGE", "{bad}");
+    }
+
+    ok(run(BIN, &ws, &["write", "plain.txt", "one\n"]));
+    ok(run(BIN, &ws, &["write", "plain.txt", "two\n"]));
+    assert_eq!(content("plain.txt"), "two\n");
+    ok(run(BIN, &ws, &["remove", "plain.txt"]));
+    assert!(!ws.join("plain.txt").exists());
+    let out = run(BIN, &ws, &["remove", "plain.txt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parsed(out)["code"], "IO_FAILURE");
 }
 
 #[test]

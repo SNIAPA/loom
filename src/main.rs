@@ -161,7 +161,12 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
     if needs_session(op.name) {
         ctx.session = Some(Session::attach(Path::new(&dir), op.name, wait)?);
     }
-    op.invoke(&mut ctx, &params).map(Some)
+    let result = op.invoke(&mut ctx, &params)?;
+    if op.name == "read" {
+        print!("{}", result.as_str().unwrap_or_default());
+        return Ok(None);
+    }
+    Ok(Some(result))
 }
 
 fn main() -> ExitCode {

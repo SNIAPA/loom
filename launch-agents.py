@@ -23,8 +23,9 @@ TOOL_SPEC = (
     "Start with: loom ws open \"TEXT\" --repo REPO ; the JSON reply has path and enter "
     "(a cd command). Then run ops with that cd or with loom -C <path> <op>. "
     "write PATH CONTENT, or pipe content on stdin with a heredoc: "
-    "loom -C <path> write PATH <<'EOF' ... EOF. read PATH returns lines with hash per line. "
-    "edit PATH takes JSON hunks on stdin. ws close --discard forgets the workspace."
+    "loom -C <path> write PATH <<'EOF' ... EOF. read PATH prints numbered lines as N|TEXT. "
+    "edit PATH takes JSON hunks ({old,new} exact substring or {line,new} insert) on stdin. "
+    "ws close --discard forgets the workspace."
 )
 CHILD_INSTRUCTIONS = (
     "You are a child agent doing ONE feature in your own loom workspace. "

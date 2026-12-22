@@ -1,7 +1,7 @@
 # loom
 
 `loom` creates a sibling jj workspace for each change. The CLI and the MCP
-stdio server expose the same 20 operations and JSON results. Requires Linux,
+stdio server expose the same 20 operations; results are JSON except `read`. Requires Linux,
 Rust 1.89 or newer, and a recent `jj` with `jj util snapshot` (tested on 0.47.1).
 The source repo must have an unambiguous local `main` bookmark.
 
@@ -17,7 +17,7 @@ cd "$workspace"
 ```
 
 Run `loom --help` for all commands. Exit codes are 0 for success, 1 for a
-runtime error, and 2 for invalid usage. CLI JSON goes to stdout. `-C PATH` (or
+runtime error, and 2 for invalid usage. CLI JSON and `read` text go to stdout. `-C PATH` (or
 `--workspace PATH`) runs any command against the workspace at PATH instead
 of the process working directory. `ws open` includes `enter`, the `cd` line
 for the new workspace. `write PATH` and `edit PATH` read content or hunk JSON
@@ -28,17 +28,23 @@ Do not modify a workspace concurrently outside the tool.
 
 ## Editing and history
 
-`read PATH [--offset N] [--limit N]` returns one-based line numbers, line
-anchors, and a whole-file hash; without `--limit` it returns up to 2000 lines. To replace or delete an existing file, pass
-its hash as `--expected-hash`. `write` without a hash is create-only.
+`read PATH [--offset N] [--limit N]` prints plain text lines as `N|TEXT`
+(one-based line number, `|` separator, the line's trailing newline stripped),
+up to 2000 lines without `--limit`; it does not return JSON. `write PATH CONTENT` creates or
+overwrites a file. `remove PATH` deletes a file.
 
-`edit PATH HUNKS` takes a JSON array. In each hunk, `line` is the first line to
-replace, `hashes` contains the anchors of all consecutive lines to replace,
-and `content` is the exact replacement text, including any newline. Empty
-replacement text deletes the selected lines. Anchors are bound to the file
-version, so an unrelated change to the same file also invalidates them.
-All hunks are validated against the original file before any are applied.
-`DRIFT` reports zero-based failed hunk indices and the current whole-file hash.
+`edit PATH HUNKS` takes a JSON array of hunks. A hunk is either
+`{"old": "...", "new": "..."}` with an optional `"replace_all": true`, or
+`{"line": N, "new": "..."}`. Replace hunks match `old` as an exact substring of
+the file text as it stands after earlier hunks in the same call. A unique match
+is replaced; zero matches fail with `DRIFT` giving the zero-based `failed_hunk`
+and `hint_lines`; multiple matches fail with `DRIFT` giving `match_count` and
+`match_lines` unless `replace_all` is true, which replaces every occurrence.
+Insert hunks place `new` after one-based line `N` (`0` inserts at the top), where
+`N` must be in `0..=line_count`; out of range fails with `DRIFT`. Inserted text
+is separated from surrounding lines by newlines as needed; at EOF `new` is
+written verbatim. Hunks apply in order to the evolving text, and any failure
+leaves the file untouched. Malformed hunks fail with `USAGE`.
 Paths are workspace-relative; listing and searching do not follow child
 symlinks. `grep` matches literal text in UTF-8 files.
 
@@ -68,7 +74,8 @@ Start `loom mcp --repo PATH`. Send one JSON-RPC 2.0 message per line to stdin;
 stdout carries only responses. Call `initialize`, then `tools/list` to get the
 argument schemas. `tools/call` with `ws_open` binds the connection to a new
 workspace and holds its lock until `ws_close` or process exit. Results and
-operation errors are returned in `structuredContent` and as JSON text. EOF
+operation errors are returned in `structuredContent` and as text; `read` text is
+plain `N|TEXT`, other results are JSON. EOF
 releases the lock but does not close the workspace; use the CLI to resume it.
 
 ## Verification
