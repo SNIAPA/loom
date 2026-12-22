@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
 use crate::session::{self, Session};
-use crate::{files, history};
+use crate::files;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -14,7 +14,6 @@ enum Kind {
     Natural,
     Bool,
     Hunks,
-    Paths,
 }
 
 impl Kind {
@@ -24,7 +23,6 @@ impl Kind {
             Self::Positive => json!({"type":"integer","minimum":1}),
             Self::Natural => json!({"type":"integer","minimum":0}),
             Self::Bool => json!({"type":"boolean"}),
-            Self::Paths => json!({"type":"array","minItems":1,"items":{"type":"string"}}),
             Self::Hunks => json!({"type":"array","minItems":1,"items":{
                 "oneOf":[
                     {
@@ -55,7 +53,7 @@ impl Kind {
                 .parse::<usize>()
                 .map(|n| json!(n))
                 .map_err(|_| usage("Expected a nonnegative integer")),
-            Self::Hunks | Self::Paths => serde_json::from_str(token)
+            Self::Hunks => serde_json::from_str(token)
                 .map_err(|err| usage(format!("Expected a JSON array: {err}"))),
         }
     }
@@ -68,9 +66,6 @@ impl Kind {
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .is_some_and(|n| n > 0 || matches!(self, Self::Natural)),
-            Self::Paths => v
-                .as_array()
-                .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
             Self::Hunks => files::parse_hunks(v).is_ok(),
         }
     }
@@ -129,15 +124,6 @@ fn s<'a>(a: &'a Value, name: &str, default: &'a str) -> &'a str {
 fn n(a: &Value, name: &str, default: usize) -> usize {
     a[name].as_u64().map_or(default, |i| i as usize)
 }
-fn paths(a: &Value) -> Vec<String> {
-    a["paths"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| p.as_str().unwrap().to_owned())
-        .collect()
-}
-
 impl Op {
     pub fn schema(&self) -> Value {
         let properties: Map<String, Value> = self
@@ -268,7 +254,7 @@ impl Op {
     }
 }
 
-use Kind::{Bool, Hunks, Natural, Paths, Positive, String as Text};
+use Kind::{Bool, Hunks, Natural, Positive, String as Text};
 
 macro_rules! op {
     ($name:literal, $cli:literal, $desc:literal, [$($arg:expr),*], $handler:expr) => {
@@ -405,107 +391,9 @@ pub static OPS: &[Op] = &[
         )
     ),
     op!(
-        "log",
-        "log",
-        "List workspace revisions, or show one permitted revision",
-        [pos("revision", Text, false)],
-        |c, a| history::log(c.session.as_ref().unwrap(), a["revision"].as_str())
-    ),
-    op!(
-        "diff",
-        "diff",
-        "Show Git diff between permitted revisions",
-        [
-            flag("from", Text, false),
-            flag("to", Text, false),
-            pos("path", Text, false)
-        ],
-        |c, a| history::diff(
-            c.session.as_ref().unwrap(),
-            s(a, "from", "base"),
-            s(a, "to", "@"),
-            a["path"].as_str()
-        )
-    ),
-    op!(
-        "new",
-        "new",
-        "Start a new change on the workspace stack",
-        [pos("text", Text, false)],
-        |c, a| history::new(c.session.as_mut().unwrap(), s(a, "text", ""))
-    ),
-    op!(
-        "describe",
-        "describe",
-        "Set the description of a change",
-        [pos("text", Text, true), flag("revision", Text, false)],
-        |c, a| history::describe(
-            c.session.as_mut().unwrap(),
-            s(a, "text", ""),
-            s(a, "revision", "@")
-        )
-    ),
-    op!(
-        "squash",
-        "squash",
-        "Squash a change into its workspace-owned parent",
-        [pos("revision", Text, false), flag("text", Text, false)],
-        |c, a| history::squash(
-            c.session.as_mut().unwrap(),
-            s(a, "revision", "@"),
-            a["text"].as_str()
-        )
-    ),
-    op!(
-        "split",
-        "split",
-        "Split selected paths into a distinct change",
-        [
-            pos("paths", Paths, true),
-            flag("text", Text, false),
-            flag("revision", Text, false)
-        ],
-        |c, a| history::split(
-            c.session.as_mut().unwrap(),
-            s(a, "revision", "@"),
-            s(a, "text", ""),
-            &paths(a)
-        )
-    ),
-    op!(
-        "rebase",
-        "rebase",
-        "Rebase the whole workspace stack onto current main",
-        [],
-        |c, _| history::rebase(c.session.as_mut().unwrap())
-    ),
-    op!(
-        "abandon",
-        "abandon",
-        "Abandon a change",
-        [pos("revision", Text, false)],
-        |c, a| history::abandon(c.session.as_mut().unwrap(), s(a, "revision", "@"))
-    ),
-    op!(
-        "restore",
-        "restore",
-        "Restore paths or the tree from an allowed revision",
-        [
-            pos("from", Text, true),
-            flag("paths", Paths, false),
-            flag("revision", Text, false)
-        ],
-        |c, a| history::restore(
-            c.session.as_mut().unwrap(),
-            s(a, "from", "base"),
-            s(a, "revision", "@"),
-            &paths(a)
-        )
-    ),
-    op!(
         "tamper",
         "tamper",
-        "Show changes made outside loom, or restore the workspace to its recorded head",
+        "Show changes made outside loom, or restore them from the recorded working copy",
         [flag("restore", Bool, false)],
         |c, a| c.session.as_mut().unwrap().tamper(a["restore"] == true)
     ),

@@ -18,7 +18,6 @@ struct Meta {
     name: String,
     repo: PathBuf,
     base: String,
-    head: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,43 +93,81 @@ pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn summary_paths(jj: &Jj, from: &str, to: &str) -> Option<Vec<String>> {
-    let out = jj
-        .run([
-            "--ignore-working-copy",
-            "diff",
-            "--summary",
-            "--from",
-            from,
-            "--to",
-            to,
-        ])
-        .ok()?;
-    Some(
-        out.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| match line.trim().split_once(' ') {
-                Some((_, path)) => path.trim().to_owned(),
-                None => line.trim().to_owned(),
-            })
-            .collect(),
-    )
+struct Tamper {
+    op: String,
+    old: String,
+    new: String,
+    paths: Vec<String>,
 }
 
-fn check_head(jj: &Jj, expected: &str) -> Result<()> {
-    let actual = jj.one("@")?.commit_id;
-    if actual == expected {
-        return Ok(());
+fn tamper_preview(jj: &Jj) -> Result<Option<Tamper>> {
+    let Some(op) = jj.probe_snapshot()? else {
+        return Ok(None);
+    };
+    let old = jj.one("@")?.commit_id;
+    let new = jj
+        .run([
+            "--at-operation",
+            &op,
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "commit_id",
+        ])?
+        .trim()
+        .to_owned();
+    if new == old {
+        return Ok(None);
     }
-    let mut details = json!({"expected": expected, "actual": actual});
-    if let Some(paths) = summary_paths(jj, expected, &actual) {
-        details["paths"] = json!(paths);
+    let paths = summary_paths(jj, Some(&op), &old, &new)?;
+    Ok(Some(Tamper {
+        op,
+        old,
+        new,
+        paths,
+    }))
+}
+
+fn require_untampered(jj: &Jj, path: &Path) -> Result<()> {
+    if path.join(PENDING).try_exists()? {
+        return Err(Error::new("JJ_FAILURE", "A previous mutation needs reconciliation").unknown());
     }
-    Err(
-        Error::new("TAMPERED", "Workspace head differs from the commit loom recorded")
-            .details(details)
-            .recovery("loom tamper to view the changes; loom tamper --restore to restore"),
-    )
+    if let Some(tamper) = tamper_preview(jj)? {
+        return Err(
+            Error::new("TAMPERED", "Workspace has changes made outside loom")
+                .details(json!({"paths": tamper.paths}))
+                .recovery("loom tamper to view the changes; loom tamper --restore to restore"),
+        );
+    }
+    Ok(())
+}
+
+fn summary_paths(jj: &Jj, at: Option<&str>, from: &str, to: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    if let Some(op) = at {
+        args.extend(["--at-operation", op]);
+    }
+    args.extend([
+        "--ignore-working-copy",
+        "diff",
+        "--summary",
+        "--from",
+        from,
+        "--to",
+        to,
+    ]);
+    let out = jj.run(args)?;
+    Ok(out
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| match line.trim().split_once(' ') {
+            Some((_, path)) => path.trim().to_owned(),
+            None => line.trim().to_owned(),
+        })
+        .collect())
 }
 
 impl Session {
@@ -179,12 +216,10 @@ impl Session {
         let setup = (|| {
             let lock = Lock::take(&path, "ws_open", wait)?;
             let jj = Jj(path.clone());
-            let head = jj.one("@")?.commit_id;
             let meta = Meta {
                 name: name.clone(),
                 repo: repo.0.clone(),
                 base,
-                head,
             };
             atomic_json(&path.join(META), &meta)?;
             Ok(Self {
@@ -302,11 +337,9 @@ impl Session {
                 conflicts.push(json!({"commit_id": rev.commit_id, "paths": paths}));
             }
         }
-        let tampered = view.head.commit_id != self.meta.head;
-        let paths = if tampered {
-            summary_paths(&self.jj, &self.meta.head, &view.head.commit_id).unwrap_or_default()
-        } else {
-            Vec::new()
+        let (tampered, paths) = match self.tamper_preview()? {
+            Some(t) => (true, t.paths),
+            None => (false, Vec::new()),
         };
         Ok(State {
             checkpoint: view.head.commit_id.clone(),
@@ -336,76 +369,72 @@ impl Session {
     }
 
     pub fn check_tampered(&self) -> Result<()> {
-        self.check_pending()?;
-        self.jj.snapshot()?;
-        check_head(&self.jj, &self.meta.head)
+        require_untampered(&self.jj, &self.path)
     }
 
-    pub fn record_head(&mut self, head: &str) -> Result<()> {
-        self.meta.head = head.to_owned();
-        atomic_json(&self.path.join(META), &self.meta)
+    fn tamper_preview(&self) -> Result<Option<Tamper>> {
+        tamper_preview(&self.jj)
     }
 
     pub fn tamper(&mut self, restore: bool) -> Result<Value> {
         self.check_pending()?;
-        self.jj.snapshot()?;
-        let expected = self.meta.head.clone();
-        let actual = self.jj.one("@")?.commit_id;
-        let paths = summary_paths(&self.jj, &expected, &actual).unwrap_or_default();
+        let Some(tamper) = self.tamper_preview()? else {
+            return Ok(json!({
+                "tampered": false,
+                "paths": [],
+                "diff": "",
+                "restored": [],
+            }));
+        };
         if !restore {
             let diff = self.jj.run([
+                "--at-operation",
+                &tamper.op,
                 "--ignore-working-copy",
                 "diff",
                 "--git",
                 "--from",
-                &expected,
+                &tamper.old,
                 "--to",
-                &actual,
+                &tamper.new,
             ])?;
             return Ok(json!({
-                "expected": expected,
-                "actual": actual,
-                "tampered": actual != expected,
-                "paths": paths,
+                "tampered": true,
+                "paths": tamper.paths,
                 "diff": diff,
             }));
         }
-        if actual != expected {
-            self.jj.run(["restore", "--from", &expected, "--to", "@"])?;
-            self.jj.snapshot()?;
+        self.jj.snapshot()?;
+        self.jj
+            .run(["restore", "--from", &tamper.old, "--into", "@"])?;
+        self.jj.snapshot()?;
+        if let Some(remaining) = self.tamper_preview()? {
+            return Err(
+                Error::new(
+                    "TAMPERED",
+                    "Workspace still differs from the recorded working copy after restore",
+                )
+                .applied()
+                .details(json!({"paths": remaining.paths}))
+                .recovery("loom tamper"),
+            );
         }
-        let head = self.jj.one("@")?.commit_id;
-        // Restoring rewrites @ with a new committer timestamp, so the commit ID
-        // can differ even when the restored content matches the recorded head.
-        if head != expected
-            && !summary_paths(&self.jj, &expected, &head).is_some_and(|paths| paths.is_empty())
-        {
-            let mut details = json!({"expected": expected, "actual": head});
-            if let Some(remaining) = summary_paths(&self.jj, &expected, &head) {
-                details["paths"] = json!(remaining);
-            }
-            return Err(Error::new(
-                "TAMPERED",
-                "Workspace still differs from the recorded head after restore",
-            )
-            .applied()
-            .details(details)
-            .recovery("loom tamper"));
-        }
-        self.record_head(&head)?;
-        Ok(json!({"expected": expected, "head": head, "restored": paths}))
+        Ok(json!({
+            "tampered": false,
+            "paths": [],
+            "diff": "",
+            "restored": tamper.paths,
+        }))
     }
 
     pub fn prepare(&self, allow_stale: bool) -> Result<View> {
-        self.check_pending()?;
-        self.jj.snapshot()?;
-        check_head(&self.jj, &self.meta.head)?;
+        self.check_tampered()?;
         let view = self.view()?;
         if !allow_stale && view.base != view.main.commit_id {
             return Err(
                 Error::new("STALE_MAIN", "Main has moved since the workspace base")
                     .state(json!(self.state_for(&view)?))
-                    .recovery("rebase"),
+                    .recovery("Run jj rebase -d main in the workspace"),
             );
         }
         Ok(view)
@@ -426,7 +455,6 @@ impl Session {
     pub fn reconcile(&mut self) -> Result<State> {
         let pending = self.path.join(PENDING);
         if !pending.try_exists()? {
-            self.jj.snapshot()?;
             return self.state();
         }
         (|| {
@@ -444,8 +472,6 @@ impl Session {
                 }
             }
             self.jj.snapshot()?;
-            let head = self.jj.one("@")?.commit_id;
-            self.record_head(&head)?;
             let state = self.state()?;
             self.clear_pending()?;
             Ok(state)
@@ -457,28 +483,6 @@ impl Session {
         self.state()
             .map(|state| json!(state))
             .map_err(|err| err.unknown())
-    }
-
-    pub fn finish_history(&mut self, new_base: Option<String>) -> Result<Value> {
-        if let Some(base) = new_base {
-            self.meta.base = base;
-        }
-        let head = self
-            .jj
-            .one("@")
-            .map_err(|err| err.unknown())?
-            .commit_id;
-        self.record_head(&head).map_err(|e| e.unknown())?;
-        let state = self.state().map_err(|err| err.unknown())?;
-        if !state.conflicts.is_empty() {
-            return Err(
-                Error::new("CONFLICT", "History updated with unresolved conflicts")
-                    .applied()
-                    .state(json!(state))
-                    .recovery("Read the conflicted paths and edit or restore them"),
-            );
-        }
-        Ok(json!(state))
     }
 
     pub fn guard_rewrite(&self, view: &View, target: &str) -> Result<()> {
@@ -610,10 +614,12 @@ pub fn gc_workspaces(path: &Path) -> Result<Value> {
             }
         };
         let jj = Jj(ws.clone());
-        let snapshot = jj.snapshot();
-        if snapshot.is_ok() {
-            check_head(&jj, &meta.head)?;
+        if let Err(err) = require_untampered(&jj, &ws) {
+            drop(lock);
+            return Err(err);
         }
+        let snapshot = jj.snapshot();
+        // An empty commit cannot contain tampered changes (snapshot absorbs them).
         let empty = snapshot.is_ok_and(|_| jj.one("@").is_ok_and(|rev| rev.empty));
         if !empty {
             kept.push(json!({"name": meta.name, "path": ws, "reason": "unlanded work"}));

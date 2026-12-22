@@ -184,8 +184,6 @@ fn apply(
                 .run(["file", "track", "--include-ignored", "--", &fileset(path)])?;
         }
         session.jj.snapshot()?;
-        let head = session.jj.one("@")?.commit_id;
-        session.record_head(&head)?;
         let state = session.mutation_state()?;
         session.clear_pending()?;
         Ok(state)

@@ -75,6 +75,20 @@ fn open_uses_main_and_sets_description() {
             &["log", "--no-graph", "-r", "main", "-T", "commit_id"]
         )
     );
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(ws.join(".jj/loom.json")).unwrap()).unwrap();
+    let mut keys: Vec<_> = meta.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["base", "name", "repo"]);
+    let name = ws.file_name().unwrap().to_str().unwrap();
+    assert_eq!(meta["name"], name);
+    assert_eq!(
+        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "description"]),
+        "Write the first task\n"
+    );
+    let bookmarks = jj(&f.repo, &["bookmark", "list"]);
+    assert!(bookmarks.contains("main"), "{bookmarks}");
+    assert!(!bookmarks.contains(name), "{bookmarks}");
 }
 
 fn run_stdin(bin: &str, dir: &Path, args: &[&str], input: &str) -> Output {
@@ -170,12 +184,6 @@ fn accepted(out: String) -> serde_json::Value {
     serde_json::from_str(&out).unwrap_or_else(|err| panic!("invalid JSON ({err}): {out}"))
 }
 
-fn meta_head(ws: &Path) -> String {
-    let raw = fs::read_to_string(ws.join(".jj/loom.json")).unwrap();
-    let meta: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    meta["head"].as_str().unwrap().to_owned()
-}
-
 #[test]
 fn tamper_detection_and_restore() {
     let f = Fixture::new();
@@ -184,7 +192,6 @@ fn tamper_detection_and_restore() {
     jj(&f.repo, &["bookmark", "move", "main", "--to", "@"]);
     let (ws, _path) = open(&f, "Tamper task");
     let head = |ws: &Path| jj(ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
-    assert_eq!(meta_head(&ws), head(&ws));
 
     let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
     assert_eq!(status["tampered"], false);
@@ -199,7 +206,6 @@ fn tamper_detection_and_restore() {
 
     let before = accepted(ok(run(BIN, &ws, &["write", "notes.txt", "one\n"])));
     let recorded = before["commit_id"].as_str().unwrap().to_owned();
-    assert_eq!(meta_head(&ws), recorded);
     assert_eq!(recorded, head(&ws));
 
     // External edit.
@@ -213,8 +219,6 @@ fn tamper_detection_and_restore() {
     let err = parsed(refused);
     assert_eq!(err["code"], "TAMPERED");
     assert_eq!(err["applied"], false);
-    assert_eq!(err["details"]["expected"], recorded.as_str());
-    assert_eq!(err["details"]["actual"], head(&ws).as_str());
     assert_eq!(err["details"]["paths"], serde_json::json!(["notes.txt"]));
     assert!(err["recovery"].as_str().unwrap().contains("loom tamper --restore"));
 
@@ -226,15 +230,6 @@ fn tamper_detection_and_restore() {
         &["remove", "notes.txt"],
         &["grep", "tampered"],
         &["list", "."],
-        &["log"],
-        &["diff"],
-        &["new"],
-        &["describe", "x"],
-        &["squash"],
-        &["split", r#"["notes.txt"]"#],
-        &["rebase"],
-        &["abandon"],
-        &["restore", "base", "--paths", r#"["notes.txt"]"#],
         &["ws", "close", "--discard"],
         &["ws", "gc"],
     ];
@@ -248,19 +243,16 @@ fn tamper_detection_and_restore() {
     // tamper without --restore shows the diff and changes nothing.
     let shown = accepted(ok(run(BIN, &ws, &["tamper"])));
     assert_eq!(shown["tampered"], true);
-    assert_eq!(shown["expected"], recorded.as_str());
     assert_eq!(shown["paths"], serde_json::json!(["notes.txt"]));
     assert!(
         shown["diff"].as_str().unwrap().contains("+tampered"),
         "{shown}"
     );
     assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "tampered\n");
-    assert_eq!(meta_head(&ws), recorded);
 
     let restored = accepted(ok(run(BIN, &ws, &["tamper", "--restore"])));
     assert_eq!(restored["restored"], serde_json::json!(["notes.txt"]));
     assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "one\n");
-    assert_eq!(meta_head(&ws), head(&ws));
     let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
     assert_eq!(status["tampered"], false);
     assert_eq!(status["paths"], serde_json::json!([]));
@@ -288,16 +280,14 @@ fn tamper_detection_and_restore() {
     assert_eq!(status["tampered"], false);
     assert!(status["paths"].as_array().unwrap().is_empty());
     ok(run(BIN, &ws, &["write", "final.txt", "done\n"]));
-    assert_eq!(meta_head(&ws), head(&ws));
 
-    // Clean edits with the search/replace syntax still track the head and tamper.
+    // Clean edits with the search/replace syntax still track tamper.
     ok(run(
         BIN,
         &ws,
         &["edit", "notes.txt", r#"[{"old":"one","new":"edited"}]"#],
     ));
     assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "edited\n");
-    assert_eq!(meta_head(&ws), head(&ws));
     let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
     assert_eq!(status["tampered"], false);
     fs::write(ws.join("notes.txt"), "external after edit\n").unwrap();
@@ -317,7 +307,6 @@ fn tamper_detection_and_restore() {
         fs::read_to_string(ws.join("notes.txt")).unwrap(),
         "final edit\n"
     );
-    assert_eq!(meta_head(&ws), head(&ws));
 }
 
 #[test]
@@ -432,36 +421,72 @@ fn edit_search_replace_and_insert() {
 }
 
 #[test]
-fn clean_operations_record_head() {
+fn history_operations_are_removed() {
     let f = Fixture::new();
-    let (ws, _path) = open(&f, "Head tracking");
-    assert_eq!(
-        meta_head(&ws),
-        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
-    );
+    let (_ws, path) = open(&f, "No wrappers");
+    let cases: &[&[&str]] = &[
+        &["log"],
+        &["diff"],
+        &["new"],
+        &["describe", "x"],
+        &["squash"],
+        &["split", r#"["notes.txt"]"#],
+        &["rebase"],
+        &["abandon"],
+        &["restore", "base"],
+    ];
+    for args in cases {
+        let mut full = vec!["-C", path.as_str()];
+        full.extend_from_slice(args);
+        let out = run(BIN, &f.dir, &full);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let value = parsed(out);
+        assert_eq!(value["code"], "USAGE", "{args:?}");
+    }
+    let help = ok(run(BIN, &f.repo, &["--help"]));
+    for name in [
+        "log", "diff", "new", "describe", "squash", "split", "rebase", "abandon", "restore",
+    ] {
+        assert!(
+            !help.lines().any(|line| line.trim_start().starts_with(&format!("{name} "))),
+            "{name} still in help:\n{help}"
+        );
+    }
+    for (name, cli) in [
+        ("read", "read"),
+        ("edit", "edit"),
+        ("write", "write"),
+        ("remove", "remove"),
+        ("list", "list"),
+        ("grep", "grep"),
+        ("ws_open", "ws open"),
+        ("ws_status", "ws status"),
+        ("ws_close", "ws close"),
+        ("ws_list", "ws list"),
+        ("ws_gc", "ws gc"),
+        ("tamper", "tamper"),
+    ] {
+        assert!(
+            help.lines().any(|line| line.trim_start().starts_with(&format!("{cli} "))),
+            "{name} missing from help:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn clean_operations_stay_untampered_with_plain_jj() {
+    let f = Fixture::new();
+    let (ws, _path) = open(&f, "Plain jj history");
     ok(run(BIN, &ws, &["write", "a.txt", "one\ntwo\n"]));
-    assert_eq!(
-        meta_head(&ws),
-        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
-    );
-    ok(run(BIN, &ws, &["new", "Second"]));
-    assert_eq!(
-        meta_head(&ws),
-        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
-    );
+    // The agent uses jj directly for history; loom must not flag it as tampering.
+    jj(&ws, &["new", "-m", "Second", "-r", "@"]);
     ok(run(BIN, &ws, &["write", "b.txt", "x\n"]));
-    ok(run(BIN, &ws, &["describe", "Renamed"]));
-    assert_eq!(
-        meta_head(&ws),
-        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
-    );
-    ok(run(BIN, &ws, &["squash"]));
-    assert_eq!(
-        meta_head(&ws),
-        jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
-    );
+    jj(&ws, &["describe", "-m", "Renamed"]);
+    jj(&ws, &["squash", "--use-destination-message"]);
     let status = accepted(ok(run(BIN, &ws, &["ws", "status"])));
     assert_eq!(status["tampered"], false);
+    assert!(status["paths"].as_array().unwrap().is_empty());
+    ok(run(BIN, &ws, &["write", "c.txt", "y\n"]));
 }
 
 #[test]

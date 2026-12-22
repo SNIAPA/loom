@@ -66,8 +66,8 @@ def revision(cwd, rev, field="commit_id"):
     return jj(cwd, "log", "--no-graph", "-r", rev, "-T", field).strip()
 
 
-def meta_head(ws):
-    return json.loads((ws / ".jj" / "loom.json").read_text())["head"]
+def meta(ws):
+    return json.loads((ws / ".jj" / "loom.json").read_text())
 
 
 def lock_test(ws, root):
@@ -78,7 +78,7 @@ def lock_test(ws, root):
     marker = root / "ready"
     (shim / "jj").write_text(
         "#!/bin/sh\n"
-        'case " $* " in *" util snapshot "*) : > "$LOOM_READY"; exec sleep 60;; esac\n'
+        'case " $* " in *--no-integrate-operation*) : > "$LOOM_READY"; exec sleep 60;; esac\n'
         f'exec {shlex.quote(real_jj)} "$@"\n'
     )
     (shim / "jj").chmod(0o755)
@@ -135,7 +135,7 @@ def mcp_test(repo):
     assert [r["id"] for r in replies] == list(range(1, 12))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep log diff new describe squash split rebase abandon restore tamper".split()
+    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep tamper".split()
     assert replies[2]["result"]["structuredContent"]["code"] == "OUT_OF_SCOPE"
     assert replies[4]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
     assert replies[5]["result"]["structuredContent"] == "1|via MCP\n"
@@ -204,7 +204,9 @@ def tamper_test(root):
     ws = Path(task(repo, "ws", "open", "Tamper task")["path"])
     status = task(ws, "ws", "status")
     assert status["tampered"] is False and status["paths"] == []
-    assert meta_head(ws) == revision(ws, "@")
+    assert set(meta(ws)) == {"name", "repo", "base"}
+    assert meta(ws)["name"] == ws.name
+    assert ws.name not in jj(repo, "bookmark", "list")
 
     # Ignored paths created by a shell are not tampering.
     (ws / "target").mkdir()
@@ -212,8 +214,7 @@ def tamper_test(root):
     status = task(ws, "ws", "status")
     assert status["tampered"] is False and status["paths"] == []
     task(ws, "write", "notes.txt", "one\n")
-    recorded = meta_head(ws)
-    assert recorded == revision(ws, "@")
+    recorded = revision(ws, "@")
 
     # External edit.
     (ws / "notes.txt").write_text("tampered\n")
@@ -221,17 +222,12 @@ def tamper_test(root):
     assert status["tampered"] is True and status["paths"] == ["notes.txt"]
     err = task(ws, "read", "notes.txt", code=1)
     assert err["code"] == "TAMPERED" and err["applied"] is False
-    assert err["details"]["expected"] == recorded
-    assert err["details"]["actual"] == revision(ws, "@")
     assert err["details"]["paths"] == ["notes.txt"]
     assert "loom tamper --restore" in err["recovery"]
     for args, kwargs in [
         (("write", "blocked.txt", "x"), {}),
         (("edit", "notes.txt", json.dumps([{"old": "tampered", "new": "y"}])), {}),
         (("grep", "tampered"), {}),
-        (("log",), {}),
-        (("diff",), {}),
-        (("new",), {}),
         (("ws", "close", "--discard"), {}),
         (("ws", "gc"), {}),
     ]:
@@ -239,16 +235,15 @@ def tamper_test(root):
     assert not (ws / "blocked.txt").exists()
 
     shown = task(ws, "tamper")
-    assert shown["tampered"] is True and shown["expected"] == recorded
+    assert shown["tampered"] is True
     assert shown["paths"] == ["notes.txt"]
     assert "+tampered" in shown["diff"]
     assert (ws / "notes.txt").read_text() == "tampered\n"
-    assert meta_head(ws) == recorded
 
     restored = task(ws, "tamper", "--restore")
     assert restored["restored"] == ["notes.txt"]
     assert (ws / "notes.txt").read_text() == "one\n"
-    assert meta_head(ws) == revision(ws, "@")
+    assert revision(ws, "@") != recorded
     status = task(ws, "ws", "status")
     assert status["tampered"] is False and status["paths"] == []
     assert read_lines(ws, "notes.txt") == [{"number": 1, "text": "one"}]
@@ -270,7 +265,6 @@ def tamper_test(root):
 
     task(ws, "edit", "notes.txt", json.dumps([{"old": "one", "new": "edited"}]))
     assert (ws / "notes.txt").read_text() == "edited\n"
-    assert meta_head(ws) == revision(ws, "@")
     status = task(ws, "ws", "status")
     assert status["tampered"] is False and status["paths"] == []
     (ws / "notes.txt").write_text("external after edit\n")
@@ -282,7 +276,6 @@ def tamper_test(root):
     assert status["tampered"] is False and status["paths"] == []
     task(ws, "edit", "notes.txt", json.dumps([{"old": "edited", "new": "final edit"}]))
     assert (ws / "notes.txt").read_text() == "final edit\n"
-    assert meta_head(ws) == revision(ws, "@")
     task(ws, "ws", "close", "--discard")
     assert not ws.exists()
 
@@ -298,10 +291,9 @@ def conflict_test(root):
     jj(repo, "new", "-m", "Advance main with same file", "main")
     (repo / "conflict.txt").write_text("upstream version\n")
     jj(repo, "bookmark", "move", "main", "--to", "@")
-    result = task(ws, "rebase", code=1)
-    assert result["code"] == "CONFLICT" and result["applied"] is True
-    assert result["state"]["conflicts"][0]["paths"] == ["conflict.txt"]
-    assert task(ws, "ws", "status")["conflicts"] == result["state"]["conflicts"]
+    jj(ws, "rebase", "-s", "@", "-d", "main")
+    state = task(ws, "ws", "status")
+    assert state["conflicts"][0]["paths"] == ["conflict.txt"]
     assert not task(ws, "write", "conflict.txt", "resolved version\n")["conflicts"]
     task(ws, "ws", "close", "--discard")
 
@@ -418,10 +410,12 @@ def acceptance(root):
     assert ws.parent == root and ws.name.startswith("repo-")
     assert revision(ws, "@", "description") == "Acceptance task"
     assert revision(ws, "@-") == revision(repo, "main")
+    assert set(meta(ws)) == {"name", "repo", "base"}
+    assert meta(ws)["name"] == ws.name
+    assert ws.name not in jj(repo, "bookmark", "list")
 
     created = task(ws, "write", "a.txt", "first\nsecond\n")
     assert created["checkpoint"] == revision(ws, "@") != opened["checkpoint"]
-    assert meta_head(ws) == created["checkpoint"]
     assert "+second" in jj(ws, "diff", "--git")
     before = read_lines(ws, "a.txt")
     assert [l["number"] for l in before] == [1, 2]
@@ -454,26 +448,26 @@ def acceptance(root):
     assert not (ws / "delete.txt").exists()
     assert task(ws, "remove", "delete.txt", code=1)["code"] == "IO_FAILURE"
 
-    assert task(ws, "log")["revisions"][0]["description"] == "Acceptance task\n"
-    assert task(ws, "log", "all()", code=1)["code"] == "OUT_OF_SCOPE"
-    assert task(ws, "describe", "forbidden", "--revision", "main", code=1)["code"] == "OUT_OF_SCOPE"
-    assert "+updated" in task(ws, "diff")["diff"]
-    boundary = task(ws, "new", "Boundary")
-    assert boundary["change_id"] != created["change_id"]
-    task(ws, "describe", "Second task change")
+    for command in [
+        ("log",),
+        ("diff",),
+        ("new",),
+        ("describe", "x"),
+        ("squash",),
+        ("split", '["a.txt"]'),
+        ("rebase",),
+        ("abandon",),
+        ("restore", "base"),
+    ]:
+        assert task(ws, *command, code=2)["code"] == "USAGE", command
+    # History is plain jj in the workspace.
+    assert "+updated" in jj(ws, "diff", "--git")
+    jj(ws, "describe", "-m", "Second task change")
     assert revision(ws, "@", "description") == "Second task change"
+    jj(ws, "new", "-m", "Split task change", "-r", "@")
     task(ws, "write", "b.txt", "split this\n")
     task(ws, "write", "c.txt", "keep this\n")
-    task(ws, "split", '["b.txt"]', "--text", "Split task change")
-    revs = task(ws, "log")["revisions"]
-    assert len(revs) == 3 and revs[1]["description"] == "Split task change\n"
-    task(ws, "squash")
-    assert len(task(ws, "log")["revisions"]) == 3
-    assert revision(ws, "@-", "description") == "Split task change"
-    task(ws, "restore", "base", "--paths", '["a.txt"]')
-    assert not (ws / "a.txt").exists()
-    task(ws, "abandon")
-    assert (ws / "a.txt").exists()
+    assert revision(ws, "@-", "description") == "Second task change"
     assert "unlanded" in task(ws, "ws", "close", code=1)["details"]
     assert ws.is_dir()
 
@@ -482,7 +476,8 @@ def acceptance(root):
     jj(repo, "bookmark", "move", "main", "--to", "@")
     assert task(ws, "ws", "status")["stale_main"]
     assert task(ws, "write", "stale.txt", "x", code=1)["code"] == "STALE_MAIN"
-    rebased = task(ws, "rebase")
+    jj(ws, "rebase", "-s", "@", "-d", "main")
+    rebased = task(ws, "ws", "status")
     assert rebased["base_id"] == rebased["main_id"] and (ws / "main.txt").read_text() == "upstream\n"
     lock_test(ws, root)
     assert task(ws, "ws", "close", "--discard")["closed"]

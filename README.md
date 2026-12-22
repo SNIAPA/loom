@@ -1,9 +1,14 @@
 # loom
 
 `loom` creates a sibling jj workspace for each change. The CLI and the MCP
-stdio server expose the same 20 operations; results are JSON except `read`. Requires Linux,
-Rust 1.89 or newer, and a recent `jj` with `jj util snapshot` (tested on 0.47.1).
-The source repo must have an unambiguous local `main` bookmark.
+stdio server expose the same 12 operations; results are JSON except `read` and
+`grep`. Requires Linux, Rust 1.89 or newer, and a recent `jj` with
+`jj util snapshot` (tested on 0.47.1). The source repo must have an
+unambiguous local `main` bookmark.
+
+Each workspace is a normal jj repo working copy. The agent runs plain `jj` for
+history (log, diff, new, describe, squash, split, rebase, abandon, restore).
+`loom` owns file edits and workspace administration.
 
 ```sh
 cargo build
@@ -12,21 +17,22 @@ workspace=$("$LOOM" ws open 'Update the status page' --repo /path/to/repo | jq -
 cd "$workspace"
 "$LOOM" write status.txt 'Ready'
 "$LOOM" read status.txt
-"$LOOM" diff
+jj diff
 "$LOOM" ws status
 ```
 
 Run `loom --help` for all commands. Exit codes are 0 for success, 1 for a
-runtime error, and 2 for invalid usage. CLI JSON and `read` text go to stdout. `-C PATH` (or
-`--workspace PATH`) runs any command against the workspace at PATH instead
-of the process working directory. `ws open` includes `enter`, the `cd` line
-for the new workspace. `write PATH` and `edit PATH` read content or hunk JSON
-from stdin when the argument is omitted. Usage errors carry the command syntax
-in `recovery`. `--wait SECS` waits up to the given duration for a busy workspace lock; the default is no wait.
-The lock coordinates `loom` clients, not direct filesystem or jj commands.
-Do not modify a workspace concurrently outside the tool.
+runtime error, and 2 for invalid usage. CLI JSON and `read`/`grep` text go to
+stdout. `-C PATH` (or `--workspace PATH`) runs any command against the
+workspace at PATH instead of the process working directory. `ws open` includes
+`enter`, the `cd` line for the new workspace. `write PATH` and `edit PATH` read
+content or hunk JSON from stdin when the argument is omitted. Usage errors
+carry the command syntax in `recovery`. `--wait SECS` waits up to the given
+duration for a busy workspace lock; the default is no wait. The lock
+coordinates `loom` clients, not direct filesystem or jj commands. Do not
+modify a workspace concurrently outside the tool.
 
-## Editing and history
+## Files
 
 `read PATH [--offset N] [--limit N]` prints plain text lines as `N|TEXT`
 (one-based line number, `|` separator, the line's trailing newline stripped),
@@ -56,23 +62,37 @@ PATTERN is a Rust regex (no lookaround or backreferences), limited to 100
 matches by default; `--ignore-case` enables case-insensitive matching, and an
 invalid regex fails with `USAGE`. No matches produce empty output.
 
-File mutations snapshot into the current jj change. Use `new` to start a new
-change. The returned `checkpoint` is the working-copy commit ID, not a
-bookmark. History commands accept `@`, `base`, `main`, or an unambiguous
-commit/change ID from the workspace stack. Mutating history cannot target base
-or main. `split` takes a JSON array of file or directory paths. Without
-`--text`, `squash` keeps the parent's description. `restore` takes a source
-revision and an optional `--paths` JSON array.
+File mutations snapshot into the current jj change. Use plain `jj new` to
+start a new change. The returned `checkpoint` is the working-copy commit ID,
+not a bookmark.
 
-If `main` has moved, use `rebase`. If rebasing or rewriting history leaves
-conflicts, the error includes `applied: true`, the checkpoint, and the
-conflicted paths per revision. If a file was written but its snapshot failed,
-`applied` is `"unknown"`; run `ws status` before further mutations.
-`ws close` refuses unlanded changes unless `--discard` is explicit. There
-is no landing operation. `ws list --repo PATH` lists the workspaces of
+## Workspaces and tamper detection
+
+`.jj/loom.json` stores the workspace name, source repo path, and base commit
+(no recorded head). After every successful mutating operation loom runs
+`jj util snapshot`. At operation start loom asks jj whether the working copy on
+disk differs from the recorded working copy (`jj diff --ignore-working-copy
+--summary` via jj's non-integrating snapshot probe). If it does, the workspace
+is tampered: every operation except `tamper` and `ws_status` fails with
+`TAMPERED`, no operation accepts the changes, and the error details list the
+changed `paths`.
+
+`tamper` shows those changes (`jj diff --ignore-working-copy` output) without
+modifying the workspace. `tamper --restore` restores the recorded working-copy
+content and re-verifies that the diff is empty. `ws status` reports `tampered`
+true or false and the changed `paths`. If a file was written but its snapshot
+failed, `applied` is `"unknown"`; run `ws status` before further mutations.
+
+`ws open` creates a new jj workspace from `main` with no bookmark; the name is
+the jj workspace name only, and opening refuses if that workspace already
+exists. If `main` has moved, run `jj rebase -d main` in the workspace; file
+mutations fail with `STALE_MAIN` until the workspace is rebased. Conflicts
+created by plain jj commands are reported by `ws status`; resolve them in the
+workspace. `ws close` refuses unlanded changes unless `--discard` is explicit.
+There is no landing operation. `ws list --repo PATH` lists the workspaces of
 the source repository with their change description, emptiness and lock holder.
 `ws gc --repo PATH` forgets and deletes workspaces that are unlocked
-and have an empty change; workspace with work or a held lock are reported in
+and have an empty change; workspaces with work or a held lock are reported in
 `kept` and left alone. Both commands also accept a workspace path and resolve
 its source repository.
 
@@ -82,9 +102,10 @@ Start `loom mcp --repo PATH`. Send one JSON-RPC 2.0 message per line to stdin;
 stdout carries only responses. Call `initialize`, then `tools/list` to get the
 argument schemas. `tools/call` with `ws_open` binds the connection to a new
 workspace and holds its lock until `ws_close` or process exit. Results and
-operation errors are returned in `structuredContent` and as text; `read` text is
-plain `N|TEXT` plus any truncation marker, other results are JSON. EOF
-releases the lock but does not close the workspace; use the CLI to resume it.
+operation errors are returned in `structuredContent` and as text; `read` and
+`grep` text is plain (`N|TEXT` plus any truncation marker for `read`), other
+results are JSON. EOF releases the lock but does not close the workspace; use
+the CLI to resume it.
 
 ## Verification
 

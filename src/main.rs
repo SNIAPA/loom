@@ -1,6 +1,5 @@
 mod error;
 mod files;
-mod history;
 mod jj;
 mod lock;
 mod mcp;
