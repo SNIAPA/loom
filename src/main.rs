@@ -105,12 +105,16 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
     }
     if cmd == "mcp" {
         *is_mcp = true;
-        match args.as_slice() {
-            [_, flag, repo] if flag == "--repo" => ctx.repo = PathBuf::from(repo),
-            [_, arg] if arg.starts_with("--repo=") => ctx.repo = PathBuf::from(&arg[7..]),
+        let repo = match args.as_slice() {
+            [_, flag, repo] if flag == "--repo" => PathBuf::from(repo),
+            [_, arg] if arg.starts_with("--repo=") => PathBuf::from(&arg[7..]),
             _ => return Err(usage("Usage: loom mcp --repo PATH")),
-        }
+        };
+        ctx.repo = if repo.is_absolute() { repo } else { cwd.join(repo) };
         ctx.dir = ctx.repo.clone();
+        if ctx.repo.join(".jj/loom.json").is_file() {
+            ctx.session = Some(Session::attach(&ctx.repo, "mcp", wait)?);
+        }
         mcp::serve(ctx)?;
         return Ok(None);
     }

@@ -123,7 +123,9 @@ its source repository.
 
 Start `loom mcp --repo PATH`. Send one JSON-RPC 2.0 message per line to stdin;
 stdout carries only responses. Call `initialize`, then `tools/list` to get the
-argument schemas. `tools/call` with `ws_open` binds the connection to a new
+argument schemas. If PATH is an existing loom workspace, the connection starts
+bound to it and holds its lock until `ws_close` or process exit. If PATH is a
+source repository, `tools/call` with `ws_open` binds the connection to a new
 workspace and holds its lock until `ws_close` or process exit. Results and
 operation errors are returned in `structuredContent` and as text; `read` and
 `grep` text is plain (`N|TEXT` plus any truncation marker for `read`), other

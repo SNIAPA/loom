@@ -169,6 +169,42 @@ def mcp_test(repo):
                 peer.kill()
 
 
+def pinned_mcp_test(repo):
+    def request(id, method, **params):
+        return {"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+
+    ws = Path(task(repo, "ws", "open", "Pinned MCP workspace")["path"])
+    # Leave @ undescribed so begin can open a fresh commit.
+    jj(ws, "new")
+    before = revision(ws, "@")
+    requests = [
+        request(1, "initialize", protocolVersion="2025-03-26", capabilities={}, clientInfo={"name": "acceptance", "version": "1"}),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        request(2, "tools/list"),
+        request(3, "tools/call", name="ws_status", arguments={}),
+        request(4, "tools/call", name="begin", arguments={"message": "Pinned MCP commit"}),
+    ]
+    wire = "".join(json.dumps(r) + "\n" for r in requests)
+    cmd = [BIN, "mcp", "--repo", str(ws)]
+    print(f"$ {shlex.join(cmd)} <<'JSON'\n{wire}JSON", flush=True)
+    p = subprocess.run(cmd, input=wire, capture_output=True, text=True, timeout=15)
+    print(p.stdout, end="")
+    assert p.returncode == 0 and not p.stderr, p
+    replies = [json.loads(line) for line in p.stdout.splitlines()]
+    assert [r["id"] for r in replies] == [1, 2, 3, 4]
+    status = replies[2]["result"]
+    assert status["isError"] is False, status
+    state = status["structuredContent"]
+    assert state["checkpoint"] == before
+    assert state["main_id"] == revision(ws, "main")
+    began = replies[3]["result"]
+    assert began["isError"] is False, began
+    assert revision(ws, "@", "description") == "Pinned MCP commit"
+    assert began["structuredContent"]["checkpoint"] == revision(ws, "@")
+    assert task(ws, "ws", "status")["checkpoint"] == revision(ws, "@")
+    assert task(ws, "ws", "close", "--discard")["closed"]
+
+
 def snapshot_recovery_test(repo, root):
     ws = Path(task(repo, "ws", "open", "Recover after snapshot failure")["path"])
     real_jj = subprocess.check_output(["which", "jj"], text=True).strip()
@@ -622,6 +658,7 @@ def acceptance(root):
     assert task(ignored, "ws", "close", "--discard")["closed"]
     assert task(repo, "read", "mcp", "--offset", "0", code=2)["code"] == "USAGE"
     mcp_test(repo)
+    pinned_mcp_test(repo)
     snapshot_recovery_test(repo, root)
     conflict_test(root)
     tamper_test(root)
