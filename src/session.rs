@@ -171,7 +171,7 @@ fn summary_paths(jj: &Jj, at: Option<&str>, from: &str, to: &str) -> Result<Vec<
 }
 
 impl Session {
-    pub fn open(repo: &Path, text: &str, wait: Duration) -> Result<Self> {
+    pub fn open(repo: &Path, text: &str, base: &str, wait: Duration) -> Result<Self> {
         let repo = Jj::root(repo)?;
         if repo.0.join(META).is_file() {
             return Err(Error::new(
@@ -180,7 +180,7 @@ impl Session {
             ));
         }
         repo.snapshot()?;
-        let base = repo.one(MAIN)?.commit_id;
+        let base = repo.one(base)?.commit_id;
         let stem =
             repo.0.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
                 Error::new("IO_FAILURE", "Repository needs a UTF-8 directory name")

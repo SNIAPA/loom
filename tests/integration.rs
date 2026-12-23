@@ -91,6 +91,43 @@ fn open_uses_main_and_sets_description() {
     assert!(!bookmarks.contains(name), "{bookmarks}");
 }
 
+#[test]
+fn open_uses_explicit_base_revision() {
+    let f = Fixture::new();
+    jj(&f.repo, &["new", "-m", "Feature base"]);
+    fs::write(f.repo.join("feature.txt"), "feature\n").unwrap();
+    jj(&f.repo, &["util", "snapshot"]);
+    jj(&f.repo, &["bookmark", "create", "alt", "-r", "@"]);
+    let alt = jj(&f.repo, &["log", "--no-graph", "-r", "alt", "-T", "commit_id"]);
+
+    let out = ok(run(BIN, &f.repo, &["ws", "open", "From bookmark", "alt"]));
+    let ws = PathBuf::from(field(&out, "path"));
+    assert_eq!(
+        jj(&ws, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]),
+        alt
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("feature.txt")).unwrap(),
+        "feature\n"
+    );
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(ws.join(".jj/loom.json")).unwrap()).unwrap();
+    assert_eq!(meta["base"], alt);
+    ok(run(BIN, &ws, &["ws", "close", "--discard"]));
+
+    let out = ok(run(BIN, &f.repo, &["ws", "open", "From at", "@"]));
+    let ws = PathBuf::from(field(&out, "path"));
+    assert_eq!(
+        jj(&ws, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]),
+        alt
+    );
+    ok(run(BIN, &ws, &["ws", "close", "--discard"]));
+
+    let out = run(BIN, &f.repo, &["ws", "open", "Bad base", "-x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(parsed(out)["code"], "USAGE");
+}
+
 fn run_stdin(bin: &str, dir: &Path, args: &[&str], input: &str) -> Output {
     let mut child = Command::new(bin)
         .current_dir(dir)

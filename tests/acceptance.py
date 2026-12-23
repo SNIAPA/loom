@@ -544,6 +544,31 @@ def jj_bundle_test(root):
     task(ws, "ws", "close", "--discard")
 
 
+def open_base_test(root):
+    repo = root / "base-repo"
+    repo.mkdir()
+    jj(repo, "git", "init", "--colocate")
+    jj(repo, "util", "snapshot")
+    jj(repo, "bookmark", "create", "main", "-r", "@")
+    jj(repo, "new", "-m", "Feature base")
+    (repo / "feature.txt").write_text("feature\n")
+    jj(repo, "util", "snapshot")
+    jj(repo, "bookmark", "create", "alt", "-r", "@")
+    alt = revision(repo, "alt")
+    assert alt != revision(repo, "main")
+
+    ws = Path(task(repo, "ws", "open", "From bookmark", "alt")["path"])
+    assert revision(ws, "@-") == alt and meta(ws)["base"] == alt
+    assert (ws / "feature.txt").read_text() == "feature\n"
+    task(ws, "ws", "close", "--discard")
+
+    ws = Path(task(repo, "ws", "open", "From at", "@")["path"])
+    assert revision(ws, "@-") == alt and meta(ws)["base"] == alt
+    task(ws, "ws", "close", "--discard")
+
+    assert task(repo, "ws", "open", "Bad base", "-x", code=2)["code"] == "USAGE"
+
+
 def file_ops_test(root):
     repo = root / "ops-repo"
     repo.mkdir()
@@ -716,6 +741,7 @@ def acceptance(root):
     edit_test(root)
     commit_gate_test(root)
     jj_bundle_test(root)
+    open_base_test(root)
     file_ops_test(root)
 
 

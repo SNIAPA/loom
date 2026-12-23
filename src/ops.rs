@@ -283,8 +283,8 @@ pub static OPS: &[Op] = &[
     op!(
         "ws_open",
         "ws open",
-        "Create and open a workspace from main; enter is the cd command for it",
-        [pos("text", Text, true), flag("repo", Text, false)],
+        "Create and open a workspace from BASE (default main); enter is the cd command for it",
+        [pos("text", Text, true), pos("base", Revision, false), flag("repo", Text, false)],
         |c, a| {
             if c.session.is_some() {
                 return Err(
@@ -292,7 +292,7 @@ pub static OPS: &[Op] = &[
                 );
             }
             let repo = a["repo"].as_str().map_or(c.dir.as_path(), Path::new);
-            let session = Session::open(repo, s(a, "text", ""), c.wait)?;
+            let session = Session::open(repo, s(a, "text", ""), s(a, "base", "main"), c.wait)?;
             let state = session.mutation_state();
             let path = session.path.clone();
             c.session = Some(session);

@@ -38,7 +38,7 @@ modify a workspace concurrently outside the tool.
 
 | CLI | MCP tool | Gate | Description |
 | --- | --- | --- | --- |
-| `ws open TEXT [--repo PATH]` | `ws_open` | none | Create and bind a workspace from `main` |
+| `ws open TEXT [BASE] [--repo PATH]` | `ws_open` | none | Create and bind a workspace from BASE (default `main`) |
 | `ws status` | `ws_status` | none | Snapshot and reconcile the bound workspace |
 | `ws close [--discard]` | `ws_close` | none | Forget and remove the workspace |
 | `ws list [--repo PATH]` | `ws_list` | none | List source-repo workspaces |
@@ -144,7 +144,7 @@ content and re-verifies that the diff is empty. `ws status` reports `tampered`
 true or false and the changed `paths`. If a file was written but its snapshot
 failed, `applied` is `"unknown"`; run `ws status` before further mutations.
 
-`ws open` creates a new jj workspace from `main` with no bookmark; the name is
+`ws open` creates a new jj workspace from BASE (default `main`) with no bookmark; the name is
 the jj workspace name only, and opening refuses if that workspace already
 exists. If `main` has moved, run `jj rebase -d main` in the workspace; file
 mutations fail with `STALE_MAIN` until the workspace is rebased. Conflicts
