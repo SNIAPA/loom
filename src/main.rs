@@ -165,7 +165,7 @@ fn run(is_mcp: &mut bool) -> Result<Option<Value>> {
         ctx.session = Some(Session::attach(Path::new(&dir), op.name, wait)?);
     }
     let result = op.invoke(&mut ctx, &params)?;
-    if matches!(op.name, "read" | "grep") {
+    if matches!(op.name, "read" | "grep" | "log" | "diff" | "status" | "oplog") {
         print!("{}", result.as_str().unwrap_or_default());
         return Ok(None);
     }

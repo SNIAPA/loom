@@ -10,6 +10,7 @@ use crate::files;
 #[derive(Clone, Copy)]
 enum Kind {
     String,
+    Revision,
     Positive,
     Natural,
     Bool,
@@ -20,6 +21,7 @@ impl Kind {
     fn schema(self) -> Value {
         match self {
             Self::String => json!({"type":"string"}),
+            Self::Revision => json!({"type":"string","minLength":1,"pattern":"^[^-]"}),
             Self::Positive => json!({"type":"integer","minimum":1}),
             Self::Natural => json!({"type":"integer","minimum":0}),
             Self::Bool => json!({"type":"boolean"}),
@@ -47,7 +49,7 @@ impl Kind {
 
     fn parse_cli(self, token: &str) -> Result {
         match self {
-            Self::String => Ok(json!(token)),
+            Self::String | Self::Revision => Ok(json!(token)),
             Self::Bool => Ok(json!(true)),
             Self::Positive | Self::Natural => token
                 .parse::<usize>()
@@ -61,6 +63,9 @@ impl Kind {
     fn valid(self, v: &Value) -> bool {
         match self {
             Self::String => v.is_string(),
+            Self::Revision => v
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !s.starts_with('-')),
             Self::Bool => v.is_boolean(),
             Self::Positive | Self::Natural => v
                 .as_u64()
@@ -107,7 +112,7 @@ pub fn needs_session(name: &str) -> bool {
 }
 
 pub fn needs_commit(name: &str) -> bool {
-    matches!(name, "edit" | "write" | "remove" | "mkdir" | "move" | "copy")
+    matches!(name, "edit" | "write" | "remove" | "mkdir" | "move" | "copy" | "undo")
 }
 
 pub struct Op {
@@ -229,6 +234,11 @@ impl Op {
                         files::parse_hunks(value)
                             .err()
                             .map_or_else(|| format!("Invalid argument {}", arg.name), |err| err.message)
+                    } else if matches!(arg.kind, Kind::Revision) {
+                        format!(
+                            "Invalid argument {}: must be non-empty and must not start with '-'",
+                            arg.name
+                        )
                     } else {
                         format!("Invalid argument {}", arg.name)
                     };
@@ -261,7 +271,7 @@ impl Op {
     }
 }
 
-use Kind::{Bool, Hunks, Natural, Positive, String as Text};
+use Kind::{Bool, Hunks, Natural, Positive, Revision, String as Text};
 
 macro_rules! op {
     ($name:literal, $cli:literal, $desc:literal, [$($arg:expr),*], $handler:expr) => {
@@ -457,6 +467,45 @@ pub static OPS: &[Op] = &[
                 return Err(usage("Message must not be empty"));
             }
             c.session.as_mut().unwrap().finish(message)
+        }
+    ),
+    op!(
+        "log",
+        "log",
+        "Show recent ledger entries for the workspace as CHANGE COMMIT DESCRIPTION lines",
+        [pos("n", Positive, false)],
+        |c, a| Ok(json!(c.session.as_ref().unwrap().jj.log_text(n(a, "n", 10))?))
+    ),
+    op!(
+        "diff",
+        "diff",
+        "Show the jj diff for REV (default @) as plain text",
+        [pos("rev", Revision, false)],
+        |c, a| Ok(json!(c.session.as_ref().unwrap().jj.diff_text(s(a, "rev", "@"))?))
+    ),
+    op!(
+        "status",
+        "status",
+        "Show the jj status of the workspace as plain text",
+        [],
+        |c, _| Ok(json!(c.session.as_ref().unwrap().jj.status_text()?))
+    ),
+    op!(
+        "oplog",
+        "oplog",
+        "Show recent jj operation log entries as plain text",
+        [pos("n", Positive, false)],
+        |c, a| Ok(json!(c.session.as_ref().unwrap().jj.oplog_text(n(a, "n", 10))?))
+    ),
+    op!(
+        "undo",
+        "undo",
+        "Undo the last jj operation in the workspace",
+        [],
+        |c, _| {
+            let session = c.session.as_mut().unwrap();
+            session.jj.undo()?;
+            session.mutation_state()
         }
     ),
 ];

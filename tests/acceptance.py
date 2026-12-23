@@ -135,7 +135,7 @@ def mcp_test(repo):
     assert [r["id"] for r in replies] == list(range(1, 12))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep tamper mkdir move copy begin close".split()
+    assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep tamper mkdir move copy begin close log diff status oplog undo".split()
     assert replies[2]["result"]["structuredContent"]["code"] == "OUT_OF_SCOPE"
     assert replies[4]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
     assert replies[5]["result"]["structuredContent"] == "1|via MCP\n"
@@ -491,6 +491,59 @@ def commit_gate_test(root):
     task(ws, "ws", "close", "--discard")
 
 
+def jj_bundle_test(root):
+    repo = root / "jj-bundle-repo"
+    repo.mkdir()
+    jj(repo, "git", "init", "--colocate")
+    jj(repo, "util", "snapshot")
+    jj(repo, "bookmark", "create", "main", "-r", "@")
+    ws = Path(task(repo, "ws", "open", "Bundle task")["path"])
+    task(ws, "write", "seed.txt", "seed\n")
+    task(ws, "close", "Bundle commit message")
+
+    log = run(ws, BIN, "log")
+    assert "Bundle commit message" in log and log.strip()
+    assert not log.lstrip().startswith("{")
+    assert run(ws, BIN, "log", "1").strip()
+
+    task(ws, "begin", "Diff task")
+    task(ws, "write", "diff.txt", "added line\n")
+    diff = run(ws, BIN, "diff")
+    assert "diff.txt" in diff and "added line" in diff
+    assert not diff.lstrip().startswith("{")
+    assert "added line" in run(ws, BIN, "diff", "@")
+    assert task(ws, "diff", "--", "-x", code=2)["code"] == "USAGE"
+    status = run(ws, BIN, "status")
+    assert "diff.txt" in status
+    oplog = run(ws, BIN, "oplog")
+    assert oplog.strip() and not oplog.lstrip().startswith("{")
+    assert run(ws, BIN, "oplog", "1").strip()
+    task(ws, "close", "Diff done")
+
+    # undo is gated like file mutators.
+    err = task(ws, "undo", code=1)
+    assert err["code"] == "NO_COMMIT" and err["recovery"] == "call begin <message> first"
+    assert revision(ws, "@-", "description").strip() == "Diff done"
+
+    task(ws, "begin", "Undo task")
+    task(ws, "write", "undo.txt", "temporary\n")
+    assert (ws / "undo.txt").exists()
+    undone = task(ws, "undo")
+    assert undone["tampered"] is False
+    assert not (ws / "undo.txt").exists()
+    assert revision(ws, "@", "description").strip() == "Undo task"
+
+    # Tamper detection and restore still work after undo.
+    task(ws, "write", "after.txt", "kept\n")
+    (ws / "after.txt").write_text("tampered\n")
+    state = task(ws, "ws", "status")
+    assert state["tampered"] is True and state["paths"] == ["after.txt"]
+    assert task(ws, "tamper", "--restore")["restored"] == ["after.txt"]
+    assert (ws / "after.txt").read_text() == "kept\n"
+    assert task(ws, "ws", "status")["tampered"] is False
+    task(ws, "ws", "close", "--discard")
+
+
 def file_ops_test(root):
     repo = root / "ops-repo"
     repo.mkdir()
@@ -614,8 +667,6 @@ def acceptance(root):
     assert task(ws, "remove", "delete.txt", code=1)["code"] == "IO_FAILURE"
 
     for command in [
-        ("log",),
-        ("diff",),
         ("new",),
         ("describe", "x"),
         ("squash",),
@@ -664,6 +715,7 @@ def acceptance(root):
     tamper_test(root)
     edit_test(root)
     commit_gate_test(root)
+    jj_bundle_test(root)
     file_ops_test(root)
 
 

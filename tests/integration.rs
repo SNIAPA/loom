@@ -425,8 +425,6 @@ fn history_operations_are_removed() {
     let f = Fixture::new();
     let (_ws, path) = open(&f, "No wrappers");
     let cases: &[&[&str]] = &[
-        &["log"],
-        &["diff"],
         &["new"],
         &["describe", "x"],
         &["squash"],
@@ -445,7 +443,7 @@ fn history_operations_are_removed() {
     }
     let help = ok(run(BIN, &f.repo, &["--help"]));
     for name in [
-        "log", "diff", "new", "describe", "squash", "split", "rebase", "abandon", "restore",
+        "new", "describe", "squash", "split", "rebase", "abandon", "restore",
     ] {
         assert!(
             !help.lines().any(|line| line.trim_start().starts_with(&format!("{name} "))),
@@ -470,6 +468,11 @@ fn history_operations_are_removed() {
         ("copy", "copy"),
         ("begin", "begin"),
         ("close", "close"),
+        ("log", "log"),
+        ("diff", "diff"),
+        ("status", "status"),
+        ("oplog", "oplog"),
+        ("undo", "undo"),
     ] {
         assert!(
             help.lines().any(|line| line.trim_start().starts_with(&format!("{cli} "))),
@@ -792,4 +795,84 @@ fn mkdir_move_copy_behaviors() {
             "missing {expected} in {paths:?}"
         );
     }
+}
+
+#[test]
+fn jj_bundle_ops_cover_log_diff_status_oplog_undo() {
+    let f = Fixture::new();
+    let (ws, _path) = open(&f, "Bundle task");
+    ok(run(BIN, &ws, &["write", "seed.txt", "seed\n"]));
+    ok(run(BIN, &ws, &["close", "Bundle commit message"]));
+
+    // log is plain text showing change id, commit id and descriptions.
+    let log = ok(run(BIN, &ws, &["log"]));
+    assert!(log.contains("Bundle commit message"), "{log}");
+    assert!(serde_json::from_str::<serde_json::Value>(&log).is_err());
+    let head = jj(&ws, &["log", "--no-graph", "-r", "@-", "-T", "commit_id.short()"]);
+    assert!(log.contains(head.trim()), "{log}");
+    let short = ok(run(BIN, &ws, &["log", "1"]));
+    assert_eq!(short.lines().count(), 1, "{short}");
+
+    // diff is plain text and non-empty inside an open commit.
+    ok(run(BIN, &ws, &["begin", "Diff task"]));
+    ok(run(BIN, &ws, &["write", "diff.txt", "added line\n"]));
+    let diff = ok(run(BIN, &ws, &["diff"]));
+    assert!(diff.contains("diff.txt"), "{diff}");
+    assert!(diff.contains("added line"), "{diff}");
+    assert!(serde_json::from_str::<serde_json::Value>(&diff).is_err());
+    let diff_rev = ok(run(BIN, &ws, &["diff", "@"]));
+    assert!(diff_rev.contains("added line"), "{diff_rev}");
+
+    // Revisions starting with '-' (or empty) are rejected as usage errors.
+    let bad_revs: &[&[&str]] = &[&["diff", "--", "-x"], &["diff", ""]];
+    for args in bad_revs {
+        let out = run(BIN, &ws, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(parsed(out)["code"], "USAGE", "{args:?}");
+    }
+
+    // status and oplog are plain text.
+    let status = ok(run(BIN, &ws, &["status"]));
+    assert!(status.contains("diff.txt"), "{status}");
+    assert!(serde_json::from_str::<serde_json::Value>(&status).is_err());
+    let oplog = ok(run(BIN, &ws, &["oplog"]));
+    assert!(!oplog.is_empty(), "{oplog}");
+    assert!(serde_json::from_str::<serde_json::Value>(&oplog).is_err());
+    let oplog_one = ok(run(BIN, &ws, &["oplog", "1"]));
+    assert!(!oplog_one.is_empty(), "{oplog_one}");
+
+    // undo outside an open commit is refused by the commit gate.
+    ok(run(BIN, &ws, &["close", "Diff done"]));
+    let out = run(BIN, &ws, &["undo"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = parsed(out);
+    assert_eq!(err["code"], "NO_COMMIT");
+    assert_eq!(err["recovery"], "call begin <message> first");
+    assert_eq!(description(&ws, "@-"), "Diff done");
+
+    // undo inside an open commit reverts the last file mutation.
+    ok(run(BIN, &ws, &["begin", "Undo task"]));
+    ok(run(BIN, &ws, &["write", "undo.txt", "temporary\n"]));
+    assert!(ws.join("undo.txt").exists());
+    assert!(ok(run(BIN, &ws, &["diff"])).contains("temporary"));
+    let undone = accepted(ok(run(BIN, &ws, &["undo"])));
+    assert_eq!(undone["tampered"], false);
+    assert!(!ws.join("undo.txt").exists());
+    assert!(!ok(run(BIN, &ws, &["diff"])).contains("temporary"));
+    assert_eq!(description(&ws, "@"), "Undo task");
+
+    // Tamper detection and restore still work after undo.
+    ok(run(BIN, &ws, &["write", "after.txt", "kept\n"]));
+    fs::write(ws.join("after.txt"), "tampered\n").unwrap();
+    let state = accepted(ok(run(BIN, &ws, &["ws", "status"])));
+    assert_eq!(state["tampered"], true);
+    assert_eq!(state["paths"], serde_json::json!(["after.txt"]));
+    let restored = accepted(ok(run(BIN, &ws, &["tamper", "--restore"])));
+    assert_eq!(restored["restored"], serde_json::json!(["after.txt"]));
+    assert_eq!(fs::read_to_string(ws.join("after.txt")).unwrap(), "kept\n");
+    assert_eq!(
+        accepted(ok(run(BIN, &ws, &["ws", "status"])))["tampered"],
+        false
+    );
+    ok(run(BIN, &ws, &["write", "final.txt", "done\n"]));
 }

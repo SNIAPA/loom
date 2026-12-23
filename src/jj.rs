@@ -145,6 +145,53 @@ impl Jj {
         self.run(["util", "snapshot"])?;
         Ok(())
     }
+
+    /// Run jj against this workspace explicitly via -R.
+    fn run_workspace(&self, args: &[&str]) -> Result<String> {
+        let mut full: Vec<&OsStr> = vec![OsStr::new("-R"), self.0.as_os_str()];
+        full.extend(args.iter().map(OsStr::new));
+        self.run(full)
+    }
+
+    /// Recent entries from the line containing @ as CHANGE COMMIT DESCRIPTION.
+    pub fn log_text(&self, count: usize) -> Result<String> {
+        let n = count.to_string();
+        let out = self.run_workspace(&[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-n",
+            &n,
+            "-r",
+            "::@",
+            "-T",
+            r#"change_id.short() ++ " " ++ commit_id.short() ++ " " ++ description.first_line() ++ "\n""#,
+        ])?;
+        let mut text = String::new();
+        for line in out.lines() {
+            text.push_str(line.trim_end());
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    pub fn diff_text(&self, rev: &str) -> Result<String> {
+        self.run_workspace(&["--ignore-working-copy", "diff", "-r", rev])
+    }
+
+    pub fn status_text(&self) -> Result<String> {
+        self.run_workspace(&["--ignore-working-copy", "status"])
+    }
+
+    pub fn oplog_text(&self, count: usize) -> Result<String> {
+        let n = count.to_string();
+        self.run_workspace(&["--ignore-working-copy", "op", "log", "-n", &n])
+    }
+
+    pub fn undo(&self) -> Result<()> {
+        self.run_workspace(&["undo"])?;
+        Ok(())
+    }
 }
 
 pub fn fileset(relative: &str) -> String {

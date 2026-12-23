@@ -1,14 +1,16 @@
 # loom
 
 `loom` creates a sibling jj workspace for each change. The CLI and the MCP
-stdio server expose the same 17 operations; results are JSON except `read` and
-`grep`. Requires Linux, Rust 1.89 or newer, and a recent `jj` with
-`jj util snapshot` (tested on 0.47.1). The source repo must have an
-unambiguous local `main` bookmark.
+stdio server expose the same 22 operations; results are JSON except the plain
+text operations `read`, `grep`, `log`, `diff`, `status`, and `oplog`. Requires
+Linux, Rust 1.89 or newer, and a recent `jj` with `jj util snapshot` (tested on
+0.47.1). The source repo must have an unambiguous local `main` bookmark.
 
-Each workspace is a normal jj repo working copy. The agent runs plain `jj` for
-history (log, diff, new, describe, squash, split, rebase, abandon, restore).
-`loom` owns file edits and workspace administration.
+Each workspace is a normal jj repo working copy. `loom` wraps workspace
+administration, file edits, and the read-only jj views `log`, `diff`, `status`,
+and `oplog`, plus gated `undo`. The agent still runs plain `jj` for the
+remaining history operations (new, describe, squash, split, rebase, abandon,
+restore).
 
 ```sh
 cargo build
@@ -22,7 +24,7 @@ jj diff
 ```
 
 Run `loom --help` for all commands. Exit codes are 0 for success, 1 for a
-runtime error, and 2 for invalid usage. CLI JSON and `read`/`grep` text go to
+runtime error, and 2 for invalid usage. CLI JSON and plain text go to
 stdout. `-C PATH` (or `--workspace PATH`) runs any command against the
 workspace at PATH instead of the process working directory. `ws open` includes
 `enter`, the `cd` line for the new workspace. `write PATH` and `edit PATH` read
@@ -31,6 +33,33 @@ carry the command syntax in `recovery`. `--wait SECS` waits up to the given
 duration for a busy workspace lock; the default is no wait. The lock
 coordinates `loom` clients, not direct filesystem or jj commands. Do not
 modify a workspace concurrently outside the tool.
+
+## Operations
+
+| CLI | MCP tool | Gate | Description |
+| --- | --- | --- | --- |
+| `ws open TEXT [--repo PATH]` | `ws_open` | none | Create and bind a workspace from `main` |
+| `ws status` | `ws_status` | none | Snapshot and reconcile the bound workspace |
+| `ws close [--discard]` | `ws_close` | none | Forget and remove the workspace |
+| `ws list [--repo PATH]` | `ws_list` | none | List source-repo workspaces |
+| `ws gc [--repo PATH]` | `ws_gc` | none | Remove unlocked empty workspaces |
+| `read PATH [--offset N] [--limit N]` | `read` | none | Read numbered UTF-8 lines |
+| `edit PATH HUNKS` | `edit` | open commit | Atomically apply exact replacements or line inserts |
+| `write PATH CONTENT` | `write` | open commit | Create or overwrite a file |
+| `remove PATH` | `remove` | open commit | Remove a file |
+| `list [PATH] [--depth N]` | `list` | none | List workspace entries |
+| `grep PATTERN [PATH] [--ignore-case] [--limit N]` | `grep` | none | Regex search UTF-8 files |
+| `tamper [--restore]` | `tamper` | none | Show or restore external changes |
+| `mkdir PATH` | `mkdir` | open commit | Create a directory and parents |
+| `move SRC DST` | `move` | open commit | Move or rename without overwriting |
+| `copy SRC DST` | `copy` | open commit | Copy recursively without overwriting |
+| `begin MESSAGE` | `begin` | none | Describe and snapshot `@` to open a commit |
+| `close [MESSAGE]` | `close` | none | Finish the open commit and start a fresh `@` |
+| `log [N]` | `log` | none | Recent entries on the `@` line (default 10) |
+| `diff [REV]` | `diff` | none | Plain `jj diff` for REV (default `@`) |
+| `status` | `status` | none | Plain `jj status` |
+| `oplog [N]` | `oplog` | none | Recent jj operation log entries (default 10) |
+| `undo` | `undo` | open commit | Undo the last jj operation |
 
 ## Files
 
@@ -69,6 +98,15 @@ PATTERN is a Rust regex (no lookaround or backreferences), limited to 100
 matches by default; `--ignore-case` enables case-insensitive matching, and an
 invalid regex fails with `USAGE`. No matches produce empty output.
 
+`status` and `oplog` return plain text. The `log`, `diff`, `status`, and `oplog` operations run
+`jj -R <workspace>` with `--ignore-working-copy` so they are read-only and
+available without an open commit. `log` and `oplog` accept a positive count `N`
+(default 10); `log` prints `CHANGE_ID COMMIT_ID DESCRIPTION` lines from `@` back
+`N` commits, and `oplog` prints jj operation log entries. `diff` takes an
+optional `REV` passed as a separate jj argv entry (default `@`); a REV starting
+with `-` is rejected with `USAGE`. `undo` reverts the last jj operation and is
+behind the commit gate.
+
 File mutations snapshot into the current jj change. The `checkpoint` returned
 by a successful mutation is the working-copy commit ID, not a bookmark.
 
@@ -82,9 +120,9 @@ a fresh empty undescribed commit; a described commit with no file changes can
 be closed. `close` fails with `NO_COMMIT` when nothing is open.
 
 While no commit is open (`@` has no description), every mutating operation
-(`edit`, `write`, `remove`, `mkdir`, `move`, `copy`) fails with `NO_COMMIT` and
+(`edit`, `write`, `remove`, `mkdir`, `move`, `copy`, `undo`) fails with `NO_COMMIT` and
 recovery `call begin <message> first`. Read-only operations (`read`, `list`,
-`grep`, `ws status`, `tamper`) and `begin`/`close` still work; all operations
+`grep`, `log`, `diff`, `status`, `oplog`, `ws status`, `tamper`) and `begin`/`close` still work; all operations
 remain listed by the MCP server. `ws open` describes its new working-copy
 commit with the workspace text, so a freshly opened workspace starts with an
 open commit. Plain `jj` history commands remain available in the workspace.
@@ -127,9 +165,9 @@ argument schemas. If PATH is an existing loom workspace, the connection starts
 bound to it and holds its lock until `ws_close` or process exit. If PATH is a
 source repository, `tools/call` with `ws_open` binds the connection to a new
 workspace and holds its lock until `ws_close` or process exit. Results and
-operation errors are returned in `structuredContent` and as text; `read` and
-`grep` text is plain (`N|TEXT` plus any truncation marker for `read`), other
-results are JSON. EOF releases the lock but does not close the workspace; use
+operation errors are returned in `structuredContent` and as text; `read`,
+`grep`, `log`, `diff`, `status`, and `oplog` text is plain (`N|TEXT` plus any
+truncation marker for `read`), other results are JSON. EOF releases the lock but does not close the workspace; use
 the CLI to resume it.
 
 ## Verification

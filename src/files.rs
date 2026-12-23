@@ -178,12 +178,24 @@ fn apply(
         return Err(err);
     }
     (|| {
-        if let Some(path) = track {
-            session
-                .jj
-                .run(["file", "track", "--include-ignored", "--", &fileset(path)])?;
-        }
         session.jj.snapshot()?;
+        if let Some(path) = track {
+            let listed = session.jj.run([
+                "--ignore-working-copy",
+                "file",
+                "list",
+                "-r",
+                "@",
+                "--",
+                &fileset(path),
+            ])?;
+            if listed.trim().is_empty() {
+                session
+                    .jj
+                    .run(["file", "track", "--include-ignored", "--", &fileset(path)])?;
+                session.jj.snapshot()?;
+            }
+        }
         let state = session.mutation_state()?;
         session.clear_pending()?;
         Ok(state)
