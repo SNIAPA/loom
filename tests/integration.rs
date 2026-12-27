@@ -55,7 +55,7 @@ fn jj(dir: &Path, args: &[&str]) -> String {
 const BIN: &str = env!("CARGO_BIN_EXE_loom");
 
 #[test]
-fn open_uses_main_and_sets_description() {
+fn open_uses_main_and_leaves_commit_idle() {
     let f = Fixture::new();
     let out = ok(run(BIN, &f.repo, &["ws", "open", "Write the first task"]));
     assert!(out.contains("\"path\":"), "no workspace path in {out}");
@@ -66,7 +66,7 @@ fn open_uses_main_and_sets_description() {
         .unwrap();
     assert_eq!(
         jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "description"]),
-        "Write the first task\n"
+        ""
     );
     assert_eq!(
         jj(&ws, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]),
@@ -82,13 +82,16 @@ fn open_uses_main_and_sets_description() {
     assert_eq!(keys, ["base", "name", "repo"]);
     let name = ws.file_name().unwrap().to_str().unwrap();
     assert_eq!(meta["name"], name);
+    let bookmarks = jj(&f.repo, &["bookmark", "list"]);
+    assert!(bookmarks.contains("main"), "{bookmarks}");
+    assert!(!bookmarks.contains(name), "{bookmarks}");
+
+    // The first begin opens the commit and seeds the message.
+    accepted(ok(run(BIN, &ws, &["begin", "Write the first task"])));
     assert_eq!(
         jj(&ws, &["log", "--no-graph", "-r", "@", "-T", "description"]),
         "Write the first task\n"
     );
-    let bookmarks = jj(&f.repo, &["bookmark", "list"]);
-    assert!(bookmarks.contains("main"), "{bookmarks}");
-    assert!(!bookmarks.contains(name), "{bookmarks}");
 }
 
 #[test]
@@ -154,6 +157,7 @@ fn field(out: &str, name: &str) -> String {
 fn open(f: &Fixture, text: &str) -> (PathBuf, String) {
     let out = ok(run(BIN, &f.repo, &["ws", "open", text]));
     let path = field(&out, "path");
+    ok(run(BIN, Path::new(&path), &["begin", text]));
     (PathBuf::from(&path), path)
 }
 

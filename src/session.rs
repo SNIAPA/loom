@@ -171,7 +171,7 @@ fn summary_paths(jj: &Jj, at: Option<&str>, from: &str, to: &str) -> Result<Vec<
 }
 
 impl Session {
-    pub fn open(repo: &Path, text: &str, base: &str, wait: Duration) -> Result<Self> {
+    pub fn open(repo: &Path, base: &str, wait: Duration) -> Result<Self> {
         let repo = Jj::root(repo)?;
         if repo.0.join(META).is_file() {
             return Err(Error::new(
@@ -206,7 +206,6 @@ impl Session {
             &name,
             "-r",
             &base,
-            &format!("--message={text}"),
             "--",
             path_arg,
         ]) {

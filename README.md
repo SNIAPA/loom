@@ -17,6 +17,7 @@ cargo build
 LOOM="$PWD/target/debug/loom"
 workspace=$("$LOOM" ws open 'Update the status page' --repo /path/to/repo | jq -r .path)
 cd "$workspace"
+"$LOOM" begin 'Update the status page'
 "$LOOM" write status.txt 'Ready'
 "$LOOM" read status.txt
 jj diff
@@ -38,7 +39,7 @@ modify a workspace concurrently outside the tool.
 
 | CLI | MCP tool | Gate | Description |
 | --- | --- | --- | --- |
-| `ws open TEXT [BASE] [--repo PATH]` | `ws_open` | none | Create and bind a workspace from BASE (default `main`) |
+| `ws open TEXT [BASE] [--repo PATH]` | `ws_open` | none | Create and bind an idle workspace from BASE (default `main`) |
 | `ws status` | `ws_status` | none | Snapshot and reconcile the bound workspace |
 | `ws close [--discard]` | `ws_close` | none | Forget and remove the workspace |
 | `ws list [--repo PATH]` | `ws_list` | none | List source-repo workspaces |
@@ -123,9 +124,11 @@ While no commit is open (`@` has no description), every mutating operation
 (`edit`, `write`, `remove`, `mkdir`, `move`, `copy`, `undo`) fails with `NO_COMMIT` and
 recovery `call begin <message> first`. Read-only operations (`read`, `list`,
 `grep`, `log`, `diff`, `status`, `oplog`, `ws status`, `tamper`) and `begin`/`close` still work; all operations
-remain listed by the MCP server. `ws open` describes its new working-copy
-commit with the workspace text, so a freshly opened workspace starts with an
-open commit. Plain `jj` history commands remain available in the workspace.
+remain listed by the MCP server. `ws open` leaves its new working-copy commit
+undescribed, with `@-` at BASE, so a freshly opened workspace is idle and its
+first `begin` opens the commit and seeds the description; the `TEXT` argument
+is accepted but not written to `@`. Plain `jj` history commands remain
+available in the workspace.
 
 ## Workspaces and tamper detection
 
@@ -144,9 +147,9 @@ content and re-verifies that the diff is empty. `ws status` reports `tampered`
 true or false and the changed `paths`. If a file was written but its snapshot
 failed, `applied` is `"unknown"`; run `ws status` before further mutations.
 
-`ws open` creates a new jj workspace from BASE (default `main`) with no bookmark; the name is
-the jj workspace name only, and opening refuses if that workspace already
-exists. If `main` has moved, run `jj rebase -d main` in the workspace; file
+`ws open` creates an idle jj workspace from BASE (default `main`) with no
+bookmark and an undescribed `@`; the name is the jj workspace name only, and
+opening refuses if that workspace already exists. If `main` has moved, run `jj rebase -d main` in the workspace; file
 mutations fail with `STALE_MAIN` until the workspace is rebased. Conflicts
 created by plain jj commands are reported by `ws status`; resolve them in the
 workspace. `ws close` refuses unlanded changes unless `--discard` is explicit.

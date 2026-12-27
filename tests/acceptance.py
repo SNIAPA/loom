@@ -70,6 +70,12 @@ def meta(ws):
     return json.loads((ws / ".jj" / "loom.json").read_text())
 
 
+def open_ws(repo, text, *extra):
+    ws = Path(task(repo, "ws", "open", text, *extra)["path"])
+    task(ws, "begin", text)
+    return ws
+
+
 def lock_test(ws, root):
     # Pause the first mutation inside jj after loom has acquired its flock.
     real_jj = subprocess.check_output(["which", "jj"], text=True).strip()
@@ -117,13 +123,14 @@ def mcp_test(repo):
         request(2, "tools/list"),
         request(3, "tools/call", name="read", arguments={"path": "mcp.txt"}),
         request(4, "tools/call", name="ws_open", arguments={"text": "MCP task"}),
-        request(5, "tools/call", name="write", arguments={"path": "mcp.txt", "content": "via MCP\n"}),
-        request(6, "tools/call", name="read", arguments={"path": "mcp.txt"}),
-        request(7, "tools/call", name="edit", arguments={"path": "mcp.txt", "hunks": [{"old": "via MCP", "new": "via MCP edited\nsecond"}]}),
-        request(8, "tools/call", name="read", arguments={"path": "mcp.txt"}),
-        request(9, "tools/call", name="read", arguments={"path": "mcp.txt", "offset": 1, "limit": 1}),
-        request(10, "tools/call", name="grep", arguments={"pattern": "via MCP", "path": "mcp.txt"}),
-        request(11, "tools/call", name="ws_close", arguments={"discard": True}),
+        request(5, "tools/call", name="begin", arguments={"message": "MCP task"}),
+        request(6, "tools/call", name="write", arguments={"path": "mcp.txt", "content": "via MCP\n"}),
+        request(7, "tools/call", name="read", arguments={"path": "mcp.txt"}),
+        request(8, "tools/call", name="edit", arguments={"path": "mcp.txt", "hunks": [{"old": "via MCP", "new": "via MCP edited\nsecond"}]}),
+        request(9, "tools/call", name="read", arguments={"path": "mcp.txt"}),
+        request(10, "tools/call", name="read", arguments={"path": "mcp.txt", "offset": 1, "limit": 1}),
+        request(11, "tools/call", name="grep", arguments={"pattern": "via MCP", "path": "mcp.txt"}),
+        request(12, "tools/call", name="ws_close", arguments={"discard": True}),
     ]
     wire = "".join(json.dumps(r) + "\n" for r in requests)
     cmd = [BIN, "mcp", "--repo", str(repo)]
@@ -132,22 +139,25 @@ def mcp_test(repo):
     print(p.stdout, end="")
     assert p.returncode == 0 and not p.stderr, p
     replies = [json.loads(line) for line in p.stdout.splitlines()]
-    assert [r["id"] for r in replies] == list(range(1, 12))
+    assert [r["id"] for r in replies] == list(range(1, 13))
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     names = [t["name"] for t in replies[1]["result"]["tools"]]
     assert names == "ws_open ws_status ws_close ws_list ws_gc read edit write remove list grep tamper mkdir move copy begin close log diff status oplog undo".split()
     assert replies[2]["result"]["structuredContent"]["code"] == "OUT_OF_SCOPE"
-    assert replies[4]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
-    assert replies[5]["result"]["structuredContent"] == "1|via MCP\n"
-    assert replies[5]["result"]["content"][0]["text"] == "1|via MCP\n"
-    assert replies[6]["result"]["isError"] is False
-    assert replies[7]["result"]["content"][0]["text"] == "1|via MCP edited\n2|second\n"
-    assert replies[8]["result"]["isError"] is False
-    assert replies[8]["result"]["structuredContent"] == "1|via MCP edited\n... 1 more lines; next offset 2\n"
-    assert replies[8]["result"]["content"][0]["text"] == "1|via MCP edited\n... 1 more lines; next offset 2\n"
-    assert replies[9]["result"]["content"][0]["text"] == "mcp.txt:1|via MCP edited\n"
-    assert replies[9]["result"]["structuredContent"] == "mcp.txt:1|via MCP edited\n"
-    assert replies[10]["result"]["structuredContent"]["closed"]
+    assert replies[3]["result"]["isError"] is False
+    assert replies[4]["result"]["isError"] is False
+    assert replies[4]["result"]["structuredContent"]["files"] == []
+    assert replies[5]["result"]["structuredContent"]["files"][0]["path"] == "mcp.txt"
+    assert replies[6]["result"]["structuredContent"] == "1|via MCP\n"
+    assert replies[6]["result"]["content"][0]["text"] == "1|via MCP\n"
+    assert replies[7]["result"]["isError"] is False
+    assert replies[8]["result"]["content"][0]["text"] == "1|via MCP edited\n2|second\n"
+    assert replies[9]["result"]["isError"] is False
+    assert replies[9]["result"]["structuredContent"] == "1|via MCP edited\n... 1 more lines; next offset 2\n"
+    assert replies[9]["result"]["content"][0]["text"] == "1|via MCP edited\n... 1 more lines; next offset 2\n"
+    assert replies[10]["result"]["content"][0]["text"] == "mcp.txt:1|via MCP edited\n"
+    assert replies[10]["result"]["structuredContent"] == "mcp.txt:1|via MCP edited\n"
+    assert replies[11]["result"]["structuredContent"]["closed"]
     assert not Path(replies[3]["result"]["structuredContent"]["path"]).exists()
     print(f"$ {shlex.join(cmd)} # interactive MCP lock check", flush=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
@@ -162,6 +172,7 @@ def mcp_test(repo):
             assert holder["pid"] == peer.pid and holder["op"] == "ws_open"
             peer.stdin.close()
             assert peer.wait(timeout=5) == 0 and ws.is_dir()
+            task(ws, "begin", "MCP lock")
             task(ws, "write", "released.txt", "MCP EOF released the lock")
             task(ws, "ws", "close", "--discard")
         finally:
@@ -174,8 +185,7 @@ def pinned_mcp_test(repo):
         return {"jsonrpc": "2.0", "id": id, "method": method, "params": params}
 
     ws = Path(task(repo, "ws", "open", "Pinned MCP workspace")["path"])
-    # Leave @ undescribed so begin can open a fresh commit.
-    jj(ws, "new")
+    assert revision(ws, "@", "description").strip() == ""
     before = revision(ws, "@")
     requests = [
         request(1, "initialize", protocolVersion="2025-03-26", capabilities={}, clientInfo={"name": "acceptance", "version": "1"}),
@@ -206,7 +216,7 @@ def pinned_mcp_test(repo):
 
 
 def snapshot_recovery_test(repo, root):
-    ws = Path(task(repo, "ws", "open", "Recover after snapshot failure")["path"])
+    ws = open_ws(repo, "Recover after snapshot failure")
     real_jj = subprocess.check_output(["which", "jj"], text=True).strip()
     shim = root / "fail-snapshot"
     shim.mkdir()
@@ -237,7 +247,7 @@ def tamper_test(root):
     (repo / ".gitignore").write_text("target/\n")
     jj(repo, "util", "snapshot")
     jj(repo, "bookmark", "create", "main", "-r", "@")
-    ws = Path(task(repo, "ws", "open", "Tamper task")["path"])
+    ws = open_ws(repo, "Tamper task")
     status = task(ws, "ws", "status")
     assert status["tampered"] is False and status["paths"] == []
     assert set(meta(ws)) == {"name", "repo", "base"}
@@ -322,7 +332,7 @@ def conflict_test(root):
     jj(repo, "git", "init", "--no-colocate")
     (repo / "conflict.txt").write_text("original\n")
     jj(repo, "bookmark", "create", "main", "-r", "@")
-    ws = Path(task(repo, "ws", "open", "Conflict task")["path"])
+    ws = open_ws(repo, "Conflict task")
     task(ws, "write", "conflict.txt", "task version\n")
     jj(repo, "new", "-m", "Advance main with same file", "main")
     (repo / "conflict.txt").write_text("upstream version\n")
@@ -340,7 +350,7 @@ def edit_test(root):
     jj(repo, "git", "init", "--colocate")
     jj(repo, "util", "snapshot")
     jj(repo, "bookmark", "create", "main", "-r", "@")
-    ws = Path(task(repo, "ws", "open", "Edit task")["path"])
+    ws = open_ws(repo, "Edit task")
     task(ws, "write", "file.txt", "alpha\nbeta\nalpha\nbeta\n")
     assert read_lines(ws, "file.txt") == [
         {"number": 1, "text": "alpha"},
@@ -441,6 +451,10 @@ def commit_gate_test(root):
     jj(repo, "util", "snapshot")
     jj(repo, "bookmark", "create", "main", "-r", "@")
     ws = Path(task(repo, "ws", "open", "Gate task")["path"])
+    assert revision(ws, "@", "description").strip() == ""
+    assert task(ws, "write", "seed.txt", "seed\n", code=1)["code"] == "NO_COMMIT"
+    task(ws, "begin", "Gate task")
+    assert revision(ws, "@", "description").strip() == "Gate task"
     task(ws, "write", "seed.txt", "seed\n")
 
     err = task(ws, "begin", "Another task", code=1)
@@ -497,7 +511,7 @@ def jj_bundle_test(root):
     jj(repo, "git", "init", "--colocate")
     jj(repo, "util", "snapshot")
     jj(repo, "bookmark", "create", "main", "-r", "@")
-    ws = Path(task(repo, "ws", "open", "Bundle task")["path"])
+    ws = open_ws(repo, "Bundle task")
     task(ws, "write", "seed.txt", "seed\n")
     task(ws, "close", "Bundle commit message")
 
@@ -564,6 +578,7 @@ def open_base_test(root):
 
     ws = Path(task(repo, "ws", "open", "From at", "@")["path"])
     assert revision(ws, "@-") == alt and meta(ws)["base"] == alt
+    assert revision(ws, "@", "description").strip() == ""
     task(ws, "ws", "close", "--discard")
 
     assert task(repo, "ws", "open", "Bad base", "-x", code=2)["code"] == "USAGE"
@@ -576,7 +591,7 @@ def file_ops_test(root):
     (repo / "escape").symlink_to(root)
     jj(repo, "util", "snapshot")
     jj(repo, "bookmark", "create", "main", "-r", "@")
-    ws = Path(task(repo, "ws", "open", "File ops task")["path"])
+    ws = open_ws(repo, "File ops task")
 
     task(ws, "mkdir", "dir/sub")
     assert (ws / "dir/sub").is_dir()
@@ -651,11 +666,13 @@ def acceptance(root):
     opened = task(root, "ws", "open", "Acceptance task", "--repo", str(repo))
     ws = Path(opened["path"])
     assert ws.parent == root and ws.name.startswith("repo-")
-    assert revision(ws, "@", "description") == "Acceptance task"
+    assert revision(ws, "@", "description") == ""
     assert revision(ws, "@-") == revision(repo, "main")
     assert set(meta(ws)) == {"name", "repo", "base"}
     assert meta(ws)["name"] == ws.name
     assert ws.name not in jj(repo, "bookmark", "list")
+    task(ws, "begin", "Acceptance task")
+    assert revision(ws, "@", "description") == "Acceptance task"
 
     created = task(ws, "write", "a.txt", "first\nsecond\n")
     assert created["checkpoint"] == revision(ws, "@") != opened["checkpoint"]
